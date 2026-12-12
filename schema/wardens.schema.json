@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/tylerjrbuell/wardens/main/schema/wardens.schema.json",
-  "title": "Wardens team (.claude/wardens.yaml)",
-  "description": "The whole warden team in one file: who owns which paths, what each warden may run, and team-wide settings. Agent prompts live in .claude/agents/<name>.md.",
+  "title": "Wardens team (wardens.yaml)",
+  "description": "The whole warden team in one file (resolved in order: wardens.yaml, .agents/wardens.yaml, .claude/wardens.yaml): who owns which paths, what each warden may run, and team-wide settings. Agent prompts live in .agents/wardens/<name>.md or .claude/agents/<name>.md.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -17,7 +17,7 @@
       "description": "An UpwardReport claiming at least this confidence must list `verification` (commands run + result)."
     },
     "ledger": { "type": "string", "default": ".wardens/ledger.jsonl", "description": "Where the hooks append the outcome ledger. Keep it under the gitignored .wardens/ directory." },
-    "agent-dirs": { "type": "array", "items": { "type": "string" }, "default": [".claude/agents"], "description": "Directories holding agent files. The plugin's bundled agents are always available." },
+    "agent-dirs": { "type": "array", "items": { "type": "string" }, "default": [".agents/wardens", ".claude/agents"], "description": "Directories holding agent primer files (searched in order). The plugin's bundled agents are always available." },
     "ownership-file": {
       "type": "string",
       "description": "An existing path→owner map, JSON `[{glob, owner}]` or `{entries: [...]}`. Each warden's authority becomes its `owns` plus every glob assigned to it here. `owner: null` rows mean unowned."
@@ -32,7 +32,7 @@
     },
     "wardens": {
       "type": "object",
-      "description": "The team. Each key is a warden name and must match an agent file's `name` (.claude/agents/<name>.md).",
+      "description": "The team. Each key is a warden name and must match an agent file's `name` (.agents/wardens/<name>.md or .claude/agents/<name>.md).",
       "propertyNames": { "pattern": "^[a-z][a-z0-9-]*$" },
       "additionalProperties": {
         "oneOf": [

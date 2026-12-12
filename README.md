@@ -2,7 +2,7 @@
 
 <h1 align="center">Wardens</h1>
 
-<p align="center"><b>Extreme-ownership agent teams for Claude Code.</b><br>
+<p align="center"><b>Extreme-ownership agent teams for Claude Code, Antigravity, and any agent runtime.</b><br>
 Bounded subagents that own a slice of your codebase, take a typed mission, stay inside their authority, and report the truth back.</p>
 
 <p align="center">
@@ -78,16 +78,21 @@ Plain subagents are a work crew: you give them a task string, they edit whatever
 
 ## The whole team in one file
 
+Config and primer files resolve in priority order so teams work cleanly across harnesses without breaking existing Claude Code setups:
+
+- **Config:** `wardens.yaml` → `.agents/wardens.yaml` → `.claude/wardens.yaml`
+- **Primers:** `.agents/wardens/<name>.md` → `.claude/agents/<name>.md` (plus bundled plugin agents)
+
 ```
-.claude/
-  wardens.yaml        ← the team: who owns what, what each may run, team-wide rules   (commit)
-  agents/
-    api-warden.md     ← each warden's prompt: its domain primer                       (commit)
+wardens.yaml (or .agents/wardens.yaml, or .claude/wardens.yaml)
+                      ← the team: who owns what, what each may run, team-wide rules   (commit)
+.agents/wardens/ (or .claude/agents/)
+  api-warden.md       ← each warden's prompt: its domain primer                       (commit)
 .wardens/
   ledger.jsonl        ← what actually happened: dispatches, reports, denials          (gitignored)
 ```
 
-**Commit `.claude/`; ignore `.wardens/`.** Authority (machine-enforced) lives in `wardens.yaml`. Knowledge (prose for the model) lives in the agent files. One diff shows every change to who may do what, and `warden doctor` flags overlaps in that one place.
+**Commit your config and primers; ignore `.wardens/`.** Authority (machine-enforced) lives in `wardens.yaml`. Knowledge (prose for the model) lives in the primer files. One diff shows every change to who may do what, and `warden doctor` and `warden team` report which config and primer directories are active.
 
 ```yaml
 # .claude/wardens.yaml
@@ -122,7 +127,7 @@ That excerpt is from [`examples/wardens.yaml`](examples/wardens.yaml), a full ni
 | `never-run` | Commands no warden may run, whatever its own `run` says. Adds to the built-ins |
 | `always-run` | Read-only commands every warden may run. Adds to the built-ins (`ls`, `cat`, `grep`, `git diff/log/show`...) |
 | `ownership-file` | Read owned globs from an existing `[{glob, owner}]` map instead of listing them here ([example](examples/variants/ownership-map.yaml)) |
-| `ledger`, `agent-dirs` | Where the ledger goes (default `.wardens/ledger.jsonl`) and where agent files live (default `.claude/agents`) |
+| `ledger`, `agent-dirs` | Where the ledger goes (default `.wardens/ledger.jsonl`) and where primer files live (default `[.agents/wardens, .claude/agents]`) |
 | `wardens.<name>.kind` | `domain` owns code and fixes it. `specialist` writes only its own reports and routes findings to owners |
 | `wardens.<name>.owns` | Globs the warden may edit. Enforced on Edit/Write and on shell redirects. Quote globs that start with `*` |
 | `wardens.<name>.run` | Commands it may run, prefix-matched per shell segment. Omit it to guard only `never-run`; use `["*"]` for anything not in `never-run` |
@@ -237,6 +242,54 @@ upward-report:
 ```
 
 The parent then follows the [`dispatch`](skills/dispatch/SKILL.md) FSM: it re-runs `pytest services/api` itself, checks that `git diff --name-only` stays inside `services/api/**`, and commits. Wardens never commit.
+
+## Provider-agnostic usage: CLI gates & `--harness`
+
+Wardens works with or without Claude Code hooks. Every contract check can run as a standalone CLI gate (from any agent, shell script, or CI job) or through a thin `--harness` hook adapter backed by the same canonical policy core.
+
+### Initialize for your harness
+
+```bash
+warden init                        # default (--harness claude): creates .claude/wardens.yaml
+warden init --harness antigravity  # creates .agents/wardens.yaml + .agents/hooks.json
+warden init --harness generic      # creates wardens.yaml at repo root (CLI-first)
+```
+
+### Standalone CLI gates (no hooks required)
+
+Any orchestrator, agent, or CI workflow can enforce the full MissionBrief → diff authority → UpwardReport loop and record telemetry into `.wardens/ledger.jsonl`:
+
+```bash
+# 1. Validate a MissionBrief before dispatching (reads a file or `-` for stdin)
+warden check-brief brief.md --warden api-warden
+cat brief.md | warden check-brief - --warden api-warden
+
+# 2. Verify git edits stay inside the warden's `owns` globs
+#    Exits non-zero on out-of-authority edits in `enforce` mode (logs without failing in `warn` mode)
+warden check-diff --warden api-warden
+warden check-diff --warden api-warden --staged
+warden check-diff --warden api-warden --base origin/main
+
+# 3. Validate an UpwardReport (including `confidence >= confidence-floor` verification)
+warden check-report report.md --warden api-warden
+```
+
+All three commands accept `--json` for machine-readable output and append to `.wardens/ledger.jsonl` so `warden stats` and `warden team` track standalone runs alongside hook-enforced runs.
+
+### Harness hook adapters (`--harness`)
+
+`warden hook` normalizes harness-specific payloads into a canonical event (`{ event, warden, action, target, payload }`), runs the shared policy evaluator, and formats the response for the target harness:
+
+```bash
+warden hook pre-tool      --harness claude       # default; existing Claude Code plugin format
+warden hook subagent-stop --harness claude
+warden hook pre-tool      --harness antigravity  # normalizes edit_file, write_file, run_command, invoke_subagent
+warden hook subagent-stop --harness antigravity  # Stop hook: emits {"decision":"allow"|"continue","reason":...}
+warden hook pre-tool      --harness cursor       # Cursor permission/followup format
+warden hook pre-tool      --harness opencode     # OpenCode allow/deny/block format
+```
+
+`warden init --harness antigravity` writes a starter `.agents/hooks.json` wired to `warden hook pre-tool --harness antigravity` and `warden hook subagent-stop --harness antigravity`.
 
 ## Examples
 
