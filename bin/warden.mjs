@@ -1,18 +1,27 @@
 #!/usr/bin/env node
-// wardens — deterministic enforcement + measurement for bounded Claude Code subagents.
+// wardens — deterministic enforcement + measurement for bounded agent teams.
 //
-// Zero dependencies. Node >= 18. The whole team lives in ONE file: .claude/wardens.yaml
+// Zero dependencies. Node >= 18. Config resolution: wardens.yaml → .agents/wardens.yaml → .claude/wardens.yaml
+// Primers resolution: .agents/wardens/<name>.md → .claude/agents/<name>.md (plus bundled agents).
 //
-//   warden init [--mode warn|enforce]   create .claude/wardens.yaml (and ignore .wardens/)
+//   warden init [--mode warn|enforce] [--harness claude|antigravity|generic]
+//                                       create wardens.yaml (+ hooks for antigravity) and ignore .wardens/
 //   warden new <name> --owns <glob> [--owns <glob>] [--run "<cmd>"] [--kind domain|specialist]
 //                                       add a warden to wardens.yaml (+ its agent file if missing)
 //   warden team [--json]                the roster: who owns what, may run what, and how they're doing
 //   warden route <path...>              which warden owns a path
 //   warden doctor [--strict]            lint wardens.yaml + agents (typos, overlaps, stale anchors, expiry)
 //   warden stats [--json]               outcome metrics from the ledger
-//   warden check brief|report           validate a MissionBrief / UpwardReport read from stdin
+//   warden check-brief <file|-> [--warden <name>] [--json]
+//                                       validate a MissionBrief against authority bounds and record to ledger
+//   warden check-diff --warden <name> [--staged] [--base <ref>] [--json]
+//                                       check git diff against a warden's owns globs and record to ledger
+//   warden check-report <file|-> [--warden <name>] [--json]
+//                                       validate an UpwardReport (including confidence floor) and record to ledger
+//   warden check brief|report           validate a MissionBrief / UpwardReport read from stdin (no ledger write)
 //   warden migrate [--dry-run]          convert v0.2 `warden:` frontmatter + .wardens/config.json into wardens.yaml
-//   warden hook pre-tool|subagent-stop  the plugin's hooks (dispatch gate, authority guard, report gate, ledger)
+//   warden hook pre-tool|subagent-stop [--harness claude|antigravity|cursor|opencode]
+//                                       harness hook adapter (dispatch gate, authority guard, report gate, ledger)
 //
 // Exit codes: 0 ok, 1 findings/invalid, 2 usage error.
 // Hooks fail OPEN on internal errors (a broken guard must never brick a session) but record the error.
@@ -218,12 +227,30 @@ export function globsOverlap(a, b) {
 // ─── Project + config + warden registry ──────────────────────────────────────
 
 export function projectDir(payload) {
-  return resolve(process.env.CLAUDE_PROJECT_DIR || payload?.cwd || process.cwd());
+  return resolve(
+    process.env.WARDEN_PROJECT_DIR ||
+    process.env.CLAUDE_PROJECT_DIR ||
+    payload?.cwd ||
+    payload?.workspacePaths?.[0] ||
+    payload?.workspace_roots?.[0] ||
+    payload?.workspace ||
+    payload?.directory ||
+    process.cwd(),
+  );
 }
 
 // The team is ONE committed file. Runtime state (the ledger) lives in .wardens/, which is gitignored.
 export const CONFIG_PATH = ".claude/wardens.yaml";
+export const CONFIG_PATHS = ["wardens.yaml", ".agents/wardens.yaml", ".claude/wardens.yaml"];
+export const DEFAULT_AGENT_DIRS = [".agents/wardens", ".claude/agents"];
 export const SCHEMA_URL = "https://raw.githubusercontent.com/tylerjrbuell/wardens/main/schema/wardens.schema.json";
+
+/** Resolve the active wardens.yaml in priority order: wardens.yaml → .agents/wardens.yaml → .claude/wardens.yaml. */
+export function resolveConfigPath(root) {
+  const existing = CONFIG_PATHS.filter((p) => existsSync(join(root, p)));
+  const path = existing[0] ?? CONFIG_PATH;
+  return { path, file: join(root, path), exists: existing.length > 0, shadowed: existing.slice(1) };
+}
 
 // No warden ever runs these. `never-run` adds to this list.
 //  - integration + release belong to the parent: commit, push, tag, rebase, publish
@@ -251,7 +278,7 @@ const KINDS = ["domain", "specialist"];
 
 /** Settings with every default filled in. Used when there is no wardens.yaml at all. */
 export function defaultSettings() {
-  return { mode: "enforce", confidenceFloor: 0.7, ledger: ".wardens/ledger.jsonl", agentDirs: [".claude/agents"], ownershipFile: null, neverCommands: [...BUILTIN_NEVER], alwaysCommands: [...BUILTIN_ALWAYS] };
+  return { mode: "enforce", confidenceFloor: 0.7, ledger: ".wardens/ledger.jsonl", agentDirs: [...DEFAULT_AGENT_DIRS], ownershipFile: null, neverCommands: [...BUILTIN_NEVER], alwaysCommands: [...BUILTIN_ALWAYS] };
 }
 
 const toList =(v) => (v == null ? [] : Array.isArray(v) ? v.filter((x) => x != null).map(String) : [String(v)]);
@@ -332,18 +359,22 @@ function readAgents(root, agentDirs) {
 }
 
 /**
- * Load the team: `.claude/wardens.yaml` merged over the bundled wardens' defaults (BUNDLED_WARDENS), plus
- * `ownership-file` globs, plus every agent file. Never throws: problems are collected for `doctor`/`team`,
- * and the valid parts still load, so one typo never silently disables the whole guard.
+ * Load the team: resolved wardens.yaml (wardens.yaml → .agents/wardens.yaml → .claude/wardens.yaml) merged over
+ * the bundled wardens' defaults (BUNDLED_WARDENS), plus `ownership-file` globs, plus every agent file.
+ * Never throws: problems are collected for `doctor`/`team`, and the valid parts still load, so one typo never
+ * silently disables the whole guard.
  */
 export function loadTeam(root) {
   const problems = [];
-  const file = join(root, CONFIG_PATH);
+  const resolved = resolveConfigPath(root);
+  const file = resolved.file;
+  const configPath = resolved.path;
+  const exists = resolved.exists;
+  const shadowedConfigs = resolved.shadowed;
   let raw = {};
-  const exists = existsSync(file);
   if (exists) {
     try { raw = parseYaml(readFileSync(file, "utf8")) ?? {}; }
-    catch (e) { problems.push(`cannot parse ${CONFIG_PATH}: ${e.message}`); }
+    catch (e) { problems.push(`cannot parse ${configPath}: ${e.message}`); }
     problems.push(...validateTeamConfig(raw));
   }
   if (!isMap(raw)) raw = {};
@@ -376,7 +407,7 @@ export function loadTeam(root) {
       agent: agents.find((a) => a.name === name) || null,
     });
   }
-  return { root, file, exists, raw, settings, wardens, agents, owned, problems };
+  return { root, file, configPath, exists, shadowedConfigs, raw, settings, wardens, agents, owned, problems };
 }
 
 /** Resolve an agent type (possibly plugin-namespaced, e.g. `wardens:debrief-scribe`) to a warden. */
@@ -418,36 +449,46 @@ export function splitShell(cmd) {
   return segs.map((s) => s.trim().replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/, "")).filter(Boolean);
 }
 
+/** Check whether editing path `p` is inside warden `w`'s edit authority. Returns null (allow) or a reason. */
+export function checkEditPath(w, p, toolName, root) {
+  if (!p) return null;
+  const abs = isAbsolute(p) ? p : resolve(root, p);
+  const rel = relative(root, abs).split("\\").join("/");
+  if (rel.startsWith("..")) return `${toolName} ${p} is outside the project`;
+  if (!matchesAny(w.edit, rel)) return `${toolName} ${rel} is outside edit authority [${w.edit.join(", ") || "none"}]`;
+  return null;
+}
+
+/** Check whether running shell command `cmd` is inside warden `w`'s authority. Returns null (allow) or a reason. */
+export function checkRunCommand(w, cmd, root, config) {
+  cmd = String(cmd || "");
+  if (/`|\$\(/.test(cmd)) return "command substitution is not allowed inside a warden (state the command explicitly)";
+  for (const seg of splitShell(cmd)) {
+    for (const never of config.neverCommands) {
+      if (startsWithCommand(seg, never)) return `\`${never}\` is reserved for the parent (wardens never integrate or release)`;
+    }
+    // Output redirection writes files: the target must be inside edit authority.
+    const cleaned = seg.replace(/\d?>&\d/g, "").replace(/&?\d?>>?\s*\/dev\/null/g, "");
+    for (const m of cleaned.matchAll(/(?:^|[^<])>>?\s*("[^"]+"|'[^']+'|[^\s;|&]+)/g)) {
+      const target = m[1].replace(/^["']|["']$/g, "");
+      const rel = relative(root, resolve(root, target)).split("\\").join("/");
+      if (!matchesAny(w.edit, rel)) return `redirect to ${target} is outside edit authority`;
+    }
+    if (w.bash == null) continue; // no allowlist declared → only never/redirect rules apply
+    const base = seg.replace(/\s*\d?>>?.*$/, "").trim();
+    const ok = [...w.bash, ...config.alwaysCommands].some((pfx) => startsWithCommand(base, pfx));
+    if (!ok) return `\`${base}\` is not in this warden's bash allowlist`;
+  }
+  return null;
+}
+
 /** Decide whether a tool call by warden `w` is inside its authority. Returns null (allow) or a reason. */
 export function checkToolCall(w, toolName, input, root, config) {
   if (EDIT_TOOLS.has(toolName)) {
-    const p = input?.file_path || input?.notebook_path;
-    if (!p) return null;
-    const abs = isAbsolute(p) ? p : resolve(root, p);
-    const rel = relative(root, abs).split("\\").join("/");
-    if (rel.startsWith("..")) return `${toolName} ${p} is outside the project`;
-    if (!matchesAny(w.edit, rel)) return `${toolName} ${rel} is outside edit authority [${w.edit.join(", ") || "none"}]`;
-    return null;
+    return checkEditPath(w, input?.file_path || input?.notebook_path, toolName, root);
   }
   if (toolName === "Bash") {
-    const cmd = String(input?.command || "");
-    if (/`|\$\(/.test(cmd)) return "command substitution is not allowed inside a warden (state the command explicitly)";
-    for (const seg of splitShell(cmd)) {
-      for (const never of config.neverCommands) {
-        if (startsWithCommand(seg, never)) return `\`${never}\` is reserved for the parent (wardens never integrate or release)`;
-      }
-      // Output redirection writes files: the target must be inside edit authority.
-      const cleaned = seg.replace(/\d?>&\d/g, "").replace(/&?\d?>>?\s*\/dev\/null/g, "");
-      for (const m of cleaned.matchAll(/(?:^|[^<])>>?\s*("[^"]+"|'[^']+'|[^\s;|&]+)/g)) {
-        const target = m[1].replace(/^["']|["']$/g, "");
-        const rel = relative(root, resolve(root, target)).split("\\").join("/");
-        if (!matchesAny(w.edit, rel)) return `redirect to ${target} is outside edit authority`;
-      }
-      if (w.bash == null) continue; // no allowlist declared → only never/redirect rules apply
-      const base = seg.replace(/\s*\d?>>?.*$/, "").trim();
-      const ok = [...w.bash, ...config.alwaysCommands].some((pfx) => startsWithCommand(base, pfx));
-      if (!ok) return `\`${base}\` is not in this warden's bash allowlist`;
-    }
+    return checkRunCommand(w, input?.command, root, config);
   }
   return null;
 }
@@ -549,13 +590,168 @@ export function computeStats(events) {
   }));
 }
 
-// ─── Hooks ───────────────────────────────────────────────────────────────────
+// ─── Standalone CLI Gates ────────────────────────────────────────────────────
+
+class UsageError extends Error {
+  constructor(message) {
+    super(message);
+    this.exitCode = 2;
+  }
+}
+
+function requireWarden(team, name) {
+  const w = findWarden(team, name);
+  if (!w) throw new UsageError(`unknown warden ${name}${didYouMean(String(name), [...team.wardens.keys()])}`);
+  return w;
+}
+
+/** Validate a MissionBrief text against an optional warden and record the dispatch outcome in the ledger. */
+export function checkBrief(root, text, { warden = null, sessionId = "cli" } = {}) {
+  const team = loadTeam(root);
+  const w = warden ? requireWarden(team, warden) : null;
+  const brief = extractBlock(text, "mission-brief", "first");
+  const problems = validateBrief(brief, w);
+  const wardenName = w?.name ?? (typeof brief?.warden === "string" ? brief.warden : null);
+  const base = { session_id: sessionId, source: "cli", warden: wardenName };
+  if (problems.length) {
+    record(root, team.settings, { ...base, event: "dispatch-rejected", problems });
+  } else {
+    record(root, team.settings, { ...base, event: "dispatch", task: brief.task || null, attempt: Number(brief.attempt ?? 1) });
+  }
+  return { ok: problems.length === 0, valid: problems.length === 0, warden: wardenName, brief, problems };
+}
+
+/** Validate an UpwardReport text against team settings (including confidence-floor) and record it in the ledger. */
+export function checkReport(root, text, { warden = null, sessionId = "cli" } = {}) {
+  const team = loadTeam(root);
+  const w = warden ? requireWarden(team, warden) : null;
+  const report = extractBlock(text, "upward-report", "last");
+  const problems = validateReport(report, team.settings);
+  const wardenName = w?.name ?? (typeof report?.warden === "string" ? report.warden : null);
+  record(root, team.settings, {
+    session_id: sessionId,
+    source: "cli",
+    event: "report",
+    warden: wardenName,
+    valid: problems.length === 0,
+    status: report?.status ?? null,
+    confidence: typeof report?.confidence === "number" ? report.confidence : null,
+    escalation: report?.["escalation-required"] === true,
+    anchors: toList(report?.["evidence-anchors"]).length,
+    ...(problems.length ? { problems } : {}),
+  });
+  return { ok: problems.length === 0, valid: problems.length === 0, warden: wardenName, report, problems };
+}
+
+function runGit(root, args) {
+  return execFileSync("git", ["-c", "core.quotepath=false", ...args], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 64 << 20,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function tryGit(root, args) {
+  try { return runGit(root, args).trim(); } catch { return null; }
+}
+
+/** Collect changed files from git (staged, vs --base ref, or working tree + untracked). */
+export function gitChangedFiles(root, { staged = false, base = null, exclude = [] } = {}) {
+  if (tryGit(root, ["rev-parse", "--is-inside-work-tree"]) !== "true") {
+    throw new UsageError(`${root} is not a git repository`);
+  }
+  const norm = (p) => String(p).replace(/\\/g, "/").replace(/^\.\//, "");
+  const excluded = new Set(exclude.map(norm));
+  const isExcludedUntracked = (p) => excluded.has(p) || p.startsWith(".wardens/");
+  const files = new Set();
+  const addLines = (out, filterUntracked = false) => {
+    for (const raw of String(out || "").split("\n")) {
+      const p = norm(raw.trim());
+      if (!p) continue;
+      if (filterUntracked && isExcludedUntracked(p)) continue;
+      files.add(p);
+    }
+  };
+
+  if (staged) {
+    if (base) {
+      const mb = tryGit(root, ["merge-base", base, "HEAD"]);
+      const diffBase = mb || base;
+      if (!mb && tryGit(root, ["rev-parse", "--verify", base]) == null) throw new UsageError(`invalid --base ref: ${base}`);
+      addLines(runGit(root, ["diff", "--cached", "--name-only", "--no-renames", diffBase]));
+    } else {
+      addLines(runGit(root, ["diff", "--cached", "--name-only", "--no-renames"]));
+    }
+  } else if (base) {
+    const mb = tryGit(root, ["merge-base", base, "HEAD"]);
+    const diffBase = mb || base;
+    if (!mb && tryGit(root, ["rev-parse", "--verify", base]) == null) throw new UsageError(`invalid --base ref: ${base}`);
+    addLines(runGit(root, ["diff", "--name-only", "--no-renames", diffBase]));
+    addLines(runGit(root, ["ls-files", "--others", "--exclude-standard"]), true);
+  } else {
+    const hasHead = tryGit(root, ["rev-parse", "--verify", "HEAD"]) != null;
+    if (hasHead) {
+      addLines(runGit(root, ["diff", "--name-only", "--no-renames", "HEAD"]));
+    } else {
+      addLines(runGit(root, ["diff", "--name-only", "--no-renames"]));
+      addLines(runGit(root, ["diff", "--cached", "--name-only", "--no-renames"]));
+    }
+    addLines(runGit(root, ["ls-files", "--others", "--exclude-standard"]), true);
+  }
+  return [...files].sort();
+}
+
+/** Check changed files in git diff against a warden's `owns` globs and record the result in the ledger. */
+export function checkDiff(root, { warden, staged = false, base = null, sessionId = "cli" } = {}) {
+  if (!warden) throw new UsageError("missing required --warden <name>");
+  const team = loadTeam(root);
+  const w = requireWarden(team, warden);
+  const files = gitChangedFiles(root, { staged, base, exclude: [team.settings.ledger] });
+  const violations = files.filter((p) => !matchesAny(w.edit, p));
+  const enforced = team.settings.mode === "enforce";
+  if (violations.length) {
+    record(root, team.settings, {
+      session_id: sessionId,
+      source: "cli",
+      event: "deny",
+      warden: w.name,
+      tool: "check-diff",
+      files: violations,
+      reason: `diff edits outside edit authority [${w.edit.join(", ") || "none"}]: ${violations.join(", ")}`,
+      enforced,
+    });
+  } else {
+    record(root, team.settings, {
+      session_id: sessionId,
+      source: "cli",
+      event: "diff-check",
+      warden: w.name,
+      files: files.length,
+      ok: true,
+    });
+  }
+  return {
+    ok: violations.length === 0 || !enforced,
+    clean: violations.length === 0,
+    warden: w.name,
+    mode: team.settings.mode,
+    enforced,
+    owns: w.edit,
+    files,
+    violations,
+  };
+}
+
+// ─── Hooks: Canonical Policy Core + Harness Adapters ─────────────────────────
 
 const readStdin = () => { try { return readFileSync(0, "utf8"); } catch { return ""; } };
 
 function lastAssistantText(payload) {
-  if (typeof payload.last_assistant_message === "string") return payload.last_assistant_message;
-  const t = payload.agent_transcript_path || payload.transcript_path;
+  for (const k of ["last_assistant_message", "lastAssistantMessage", "response"]) {
+    if (typeof payload?.[k] === "string") return payload[k];
+  }
+  const t = payload?.agent_transcript_path || payload?.transcript_path || payload?.transcriptPath;
   if (!t || !existsSync(t)) return "";
   const lines = readFileSync(t, "utf8").split("\n").filter(Boolean);
   for (let k = lines.length - 1; k >= 0; k--) {
@@ -566,62 +762,387 @@ function lastAssistantText(payload) {
         const text = Array.isArray(msg.content) ? msg.content.filter((c) => c.type === "text").map((c) => c.text).join("\n") : String(msg.content);
         if (text.trim()) return text;
       }
+      if (typeof m.text === "string" && (m.role === "assistant" || m.role === "model") && m.text.trim()) return m.text;
     } catch { /* skip */ }
   }
   return "";
 }
 
-const deny = (reason) => process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } }));
+function canonicalHookEvent(hookEvent) {
+  if (hookEvent === "PreToolUse") return "pre-tool";
+  if (hookEvent === "stop" || hookEvent === "Stop" || hookEvent === "SubagentStop") return "subagent-stop";
+  return hookEvent;
+}
 
-function hookPreTool(payload) {
-  const root = projectDir(payload);
+function parseToolArgs(raw) {
+  if (isMap(raw)) return raw;
+  if (typeof raw === "string") {
+    try { const parsed = JSON.parse(raw); return isMap(parsed) ? parsed : {}; } catch { return {}; }
+  }
+  return {};
+}
+
+const ANTIGRAVITY_EDIT_TOOLS = new Set(["edit_file", "write_file", "replace_file_content", "multi_replace_file_content", "write_to_file"]);
+const CURSOR_EDIT_TOOLS = new Set(["Edit", "Write", "StrReplace", "ApplyPatch", "edit_file", "write_file"]);
+const CURSOR_RUN_TOOLS = new Set(["Shell", "Bash", "bash", "run_terminal_cmd", "run_command"]);
+const CURSOR_DISPATCH_TOOLS = new Set(["Task", "Agent", "subagent", "invoke_subagent"]);
+const OPENCODE_EDIT_TOOLS = new Set(["edit", "write", "patch", "multiedit", "Edit", "Write"]);
+const OPENCODE_RUN_TOOLS = new Set(["bash", "shell", "Bash"]);
+const OPENCODE_DISPATCH_TOOLS = new Set(["task", "agent", "subagent", "Task", "Agent"]);
+
+export const HARNESSES = {
+  claude: {
+    normalize(hookEvent, payload = {}) {
+      const event = canonicalHookEvent(hookEvent);
+      if (event === "pre-tool") {
+        const toolName = payload.tool_name;
+        const input = payload.tool_input || {};
+        if (toolName === "Agent" || toolName === "Task") {
+          return {
+            event,
+            warden: input.subagent_type ?? null,
+            action: "dispatch",
+            target: { prompt: input.prompt ?? "", description: input.description ?? null, subagentType: input.subagent_type ?? null },
+            payload,
+          };
+        }
+        if (EDIT_TOOLS.has(toolName)) {
+          return {
+            event,
+            warden: payload.agent_type ?? null,
+            action: "edit",
+            target: { path: input.file_path || input.notebook_path || null, toolName },
+            payload,
+          };
+        }
+        if (toolName === "Bash") {
+          return {
+            event,
+            warden: payload.agent_type ?? null,
+            action: "run",
+            target: { command: String(input.command || ""), toolName },
+            payload,
+          };
+        }
+        return { event, warden: payload.agent_type ?? null, action: null, target: null, payload };
+      }
+      if (event === "subagent-stop") {
+        return {
+          event,
+          warden: payload.agent_type ?? null,
+          action: "stop",
+          target: { message: lastAssistantText(payload), stopHookActive: Boolean(payload.stop_hook_active) },
+          payload,
+        };
+      }
+      return { event, warden: null, action: null, target: null, payload };
+    },
+    format(hookEvent, decision) {
+      if (!decision || decision.decision === "allow") return null;
+      const event = canonicalHookEvent(hookEvent);
+      if (event === "pre-tool" && decision.decision === "deny") {
+        return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: decision.reason } };
+      }
+      if (event === "subagent-stop" && decision.decision === "block") {
+        return { decision: "block", reason: decision.reason };
+      }
+      return null;
+    },
+  },
+
+  antigravity: {
+    normalize(hookEvent, payload = {}) {
+      const event = canonicalHookEvent(hookEvent);
+      const activeWarden = payload.agentType ?? payload.agent_type ?? payload.subagentType ?? payload.subagent_type ?? payload.warden ?? process.env.WARDEN_NAME ?? null;
+      if (event === "pre-tool") {
+        const toolName = payload.toolCall?.name ?? payload.tool_name ?? payload.toolName ?? null;
+        const args = parseToolArgs(payload.toolCall?.args ?? payload.tool_input ?? payload.toolInput ?? payload.args);
+        if (toolName === "invoke_subagent") {
+          const targetWarden = args.TypeName ?? args.type_name ?? args.subagent_type ?? args.warden ?? null;
+          return {
+            event,
+            warden: targetWarden,
+            action: "dispatch",
+            target: { prompt: args.Prompt ?? args.prompt ?? "", description: args.Role ?? args.role ?? args.description ?? null, subagentType: targetWarden },
+            payload,
+          };
+        }
+        if (ANTIGRAVITY_EDIT_TOOLS.has(toolName)) {
+          return {
+            event,
+            warden: activeWarden,
+            action: "edit",
+            target: { path: args.Path ?? args.path ?? args.file_path ?? args.TargetFile ?? null, toolName },
+            payload,
+          };
+        }
+        if (toolName === "run_command") {
+          return {
+            event,
+            warden: activeWarden,
+            action: "run",
+            target: { command: String(args.CommandLine ?? args.command_line ?? args.command ?? ""), toolName },
+            payload,
+          };
+        }
+        return { event, warden: activeWarden, action: null, target: null, payload };
+      }
+      if (event === "subagent-stop") {
+        return {
+          event,
+          warden: activeWarden,
+          action: "stop",
+          target: { message: lastAssistantText(payload), stopHookActive: Boolean(payload.continuationActive ?? payload.stop_hook_active ?? payload.stopHookActive) },
+          payload,
+        };
+      }
+      return { event, warden: null, action: null, target: null, payload };
+    },
+    format(hookEvent, decision) {
+      const event = canonicalHookEvent(hookEvent);
+      if (event === "pre-tool") {
+        if (!decision || decision.decision === "allow") return { decision: "allow" };
+        return { decision: "deny", reason: decision.reason };
+      }
+      if (event === "subagent-stop") {
+        if (!decision || decision.decision === "allow") return { decision: "allow" };
+        return { decision: "continue", reason: decision.reason };
+      }
+      return { decision: "allow" };
+    },
+  },
+
+  cursor: {
+    normalize(hookEvent, payload = {}) {
+      const event = canonicalHookEvent(hookEvent);
+      const activeWarden = payload.agent_type ?? payload.subagent_type ?? payload.warden ?? process.env.WARDEN_NAME ?? null;
+      if (event === "pre-tool") {
+        const toolName = payload.tool_name ?? payload.toolName ?? (payload.command != null ? "Shell" : payload.file_path != null ? "Edit" : null);
+        const input = payload.tool_input ?? payload.args ?? payload;
+        if (CURSOR_DISPATCH_TOOLS.has(toolName)) {
+          const targetWarden = input.subagent_type ?? input.agent ?? input.TypeName ?? input.warden ?? null;
+          return {
+            event,
+            warden: targetWarden,
+            action: "dispatch",
+            target: { prompt: input.prompt ?? input.Prompt ?? "", description: input.description ?? null, subagentType: targetWarden },
+            payload,
+          };
+        }
+        if (CURSOR_EDIT_TOOLS.has(toolName)) {
+          return {
+            event,
+            warden: activeWarden,
+            action: "edit",
+            target: { path: input.file_path ?? input.path ?? input.Path ?? null, toolName },
+            payload,
+          };
+        }
+        if (CURSOR_RUN_TOOLS.has(toolName)) {
+          return {
+            event,
+            warden: activeWarden,
+            action: "run",
+            target: { command: String(input.command ?? input.CommandLine ?? ""), toolName },
+            payload,
+          };
+        }
+        return { event, warden: activeWarden, action: null, target: null, payload };
+      }
+      if (event === "subagent-stop") {
+        return {
+          event,
+          warden: activeWarden,
+          action: "stop",
+          target: { message: lastAssistantText(payload), stopHookActive: Boolean(payload.stop_hook_active || (typeof payload.loop_count === "number" && payload.loop_count > 0)) },
+          payload,
+        };
+      }
+      return { event, warden: null, action: null, target: null, payload };
+    },
+    format(hookEvent, decision) {
+      const event = canonicalHookEvent(hookEvent);
+      if (event === "pre-tool") {
+        if (!decision || decision.decision === "allow") return { permission: "allow" };
+        return { permission: "deny", userMessage: decision.reason, agentMessage: decision.reason };
+      }
+      if (event === "subagent-stop") {
+        if (!decision || decision.decision === "allow") return {};
+        return { followup_message: decision.reason };
+      }
+      return {};
+    },
+  },
+
+  opencode: {
+    normalize(hookEvent, payload = {}) {
+      const event = canonicalHookEvent(hookEvent);
+      const activeWarden = payload.agent ?? payload.agent_type ?? payload.subagent_type ?? payload.warden ?? process.env.WARDEN_NAME ?? null;
+      if (event === "pre-tool") {
+        const toolName = payload.tool ?? payload.tool_name ?? payload.toolName ?? null;
+        const input = payload.args ?? payload.input ?? payload.tool_input ?? {};
+        if (OPENCODE_DISPATCH_TOOLS.has(toolName)) {
+          const targetWarden = input.subagent_type ?? input.agent ?? input.type ?? null;
+          return {
+            event,
+            warden: targetWarden,
+            action: "dispatch",
+            target: { prompt: input.prompt ?? "", description: input.description ?? null, subagentType: targetWarden },
+            payload,
+          };
+        }
+        if (OPENCODE_EDIT_TOOLS.has(toolName)) {
+          return {
+            event,
+            warden: activeWarden,
+            action: "edit",
+            target: { path: input.filePath ?? input.file_path ?? input.path ?? null, toolName },
+            payload,
+          };
+        }
+        if (OPENCODE_RUN_TOOLS.has(toolName)) {
+          return {
+            event,
+            warden: activeWarden,
+            action: "run",
+            target: { command: String(input.command ?? ""), toolName },
+            payload,
+          };
+        }
+        return { event, warden: activeWarden, action: null, target: null, payload };
+      }
+      if (event === "subagent-stop") {
+        return {
+          event,
+          warden: activeWarden,
+          action: "stop",
+          target: { message: lastAssistantText(payload), stopHookActive: Boolean(payload.stop_hook_active ?? payload.stopHookActive) },
+          payload,
+        };
+      }
+      return { event, warden: null, action: null, target: null, payload };
+    },
+    format(hookEvent, decision) {
+      const event = canonicalHookEvent(hookEvent);
+      if (event === "pre-tool") {
+        if (!decision || decision.decision === "allow") return { decision: "allow" };
+        return { decision: "deny", reason: decision.reason };
+      }
+      if (event === "subagent-stop") {
+        if (!decision || decision.decision === "allow") return { decision: "allow" };
+        return { decision: "block", reason: decision.reason };
+      }
+      return { decision: "allow" };
+    },
+  },
+};
+
+function getHarness(name) {
+  const h = HARNESSES[name];
+  if (!h) throw new UsageError(`unknown harness "${name}" (supported: ${Object.keys(HARNESSES).join(", ")})`);
+  return h;
+}
+
+/** Normalize a harness-specific hook payload into the canonical shape `{ event, warden, action, target, payload }`. */
+export function normalizeHookEvent(harness, hookEvent, payload) {
+  return getHarness(harness).normalize(hookEvent, payload);
+}
+
+/** Format a canonical policy decision into a harness-specific hook response (or null to emit nothing). */
+export function formatHookResponse(harness, hookEvent, decision) {
+  return getHarness(harness).format(hookEvent, decision);
+}
+
+/** Evaluate a canonical hook event `{ event, warden, action, target, payload }` against the team's policy. */
+export function evaluatePolicy(canonical, root, { harness = "claude" } = {}) {
+  if (!canonical || !canonical.action) return { decision: "allow" };
   const team = loadTeam(root);
   const config = team.settings;
-  const base = { session_id: payload.session_id, agent_id: payload.agent_id };
+  const p = canonical.payload || {};
+  const session_id = p.session_id ?? p.sessionId ?? p.conversationId ?? p.conversation_id ?? p.sessionID;
+  const agent_id = p.agent_id ?? p.agentId ?? p.toolCall?.id;
+  const base = { session_id, agent_id, ...(harness && harness !== "claude" ? { harness } : {}) };
 
-  // 1) Dispatch gate — a warden may only be spawned with a valid, authority-narrowing MissionBrief.
-  if (payload.tool_name === "Agent" || payload.tool_name === "Task") {
-    const w = findWarden(team, payload.tool_input?.subagent_type);
-    if (!w) return;
-    const brief = extractBlock(payload.tool_input?.prompt, "mission-brief", "first");
+  if (canonical.action === "dispatch") {
+    const w = findWarden(team, canonical.warden);
+    if (!w) return { decision: "allow" };
+    const brief = extractBlock(canonical.target?.prompt, "mission-brief", "first");
     const errs = validateBrief(brief, w);
     if (errs.length) {
       record(root, config, { ...base, event: "dispatch-rejected", warden: w.name, problems: errs });
-      if (config.mode === "enforce") deny(`MissionBrief rejected for ${w.name}:\n- ${errs.join("\n- ")}\nFix the brief (see the mission-brief skill) and re-dispatch.`);
-      return;
+      if (config.mode === "enforce") {
+        return {
+          decision: "deny",
+          action: "dispatch",
+          warden: w.name,
+          problems: errs,
+          reason: `MissionBrief rejected for ${w.name}:\n- ${errs.join("\n- ")}\nFix the brief (see the mission-brief skill) and re-dispatch.`,
+        };
+      }
+      return { decision: "allow", action: "dispatch", warden: w.name, problems: errs };
     }
-    record(root, config, { ...base, event: "dispatch", warden: w.name, task: brief.task || payload.tool_input?.description || null, attempt: Number(brief.attempt ?? 1) });
-    return;
+    record(root, config, { ...base, event: "dispatch", warden: w.name, task: brief.task || canonical.target?.description || null, attempt: Number(brief.attempt ?? 1) });
+    return { decision: "allow", action: "dispatch", warden: w.name };
   }
 
-  // 2) Authority guard — tool calls made inside a warden.
-  const w = findWarden(team, payload.agent_type);
-  if (!w) return;
-  const reason = checkToolCall(w, payload.tool_name, payload.tool_input, root, config);
-  if (!reason) return;
-  record(root, config, { ...base, event: "deny", warden: w.name, tool: payload.tool_name, reason, enforced: config.mode === "enforce" });
-  if (config.mode === "enforce") deny(`denied-by-authority (${w.name}): ${reason}. Do not work around this. Finish with an upward-report: status: denied-by-authority, naming the out-of-scope path/command in blockers.`);
+  if (canonical.action === "edit" || canonical.action === "run") {
+    const w = findWarden(team, canonical.warden);
+    if (!w) return { decision: "allow" };
+    const toolName = canonical.target?.toolName || (canonical.action === "edit" ? "Edit" : "Bash");
+    const reason = canonical.action === "edit"
+      ? checkEditPath(w, canonical.target?.path, toolName, root)
+      : checkRunCommand(w, canonical.target?.command, root, config);
+    if (!reason) return { decision: "allow", action: canonical.action, warden: w.name };
+    record(root, config, { ...base, event: "deny", warden: w.name, tool: toolName, reason, enforced: config.mode === "enforce" });
+    if (config.mode === "enforce") {
+      return {
+        decision: "deny",
+        action: canonical.action,
+        warden: w.name,
+        reason: `denied-by-authority (${w.name}): ${reason}. Do not work around this. Finish with an upward-report: status: denied-by-authority, naming the out-of-scope path/command in blockers.`,
+      };
+    }
+    return { decision: "allow", action: canonical.action, warden: w.name, reason };
+  }
+
+  if (canonical.action === "stop") {
+    const w = findWarden(team, canonical.warden);
+    if (!w) return { decision: "allow" };
+    const report = extractBlock(canonical.target?.message, "upward-report", "last");
+    const errs = validateReport(report, config);
+    if (errs.length && !canonical.target?.stopHookActive && config.mode === "enforce") {
+      record(root, config, { ...base, warden: w.name, event: "report-rejected", problems: errs });
+      return {
+        decision: "block",
+        action: "stop",
+        warden: w.name,
+        problems: errs,
+        reason: `Your UpwardReport is invalid:\n- ${errs.join("\n- ")}\nEnd your response with a corrected \`upward-report:\` YAML block (see the upward-report skill). Do not redo the work.`,
+      };
+    }
+    record(root, config, {
+      ...base,
+      warden: w.name,
+      event: "report",
+      valid: errs.length === 0,
+      status: report?.status ?? null,
+      confidence: typeof report?.confidence === "number" ? report.confidence : null,
+      escalation: report?.["escalation-required"] === true,
+      anchors: toList(report?.["evidence-anchors"]).length,
+    });
+    return { decision: "allow", action: "stop", warden: w.name, problems: errs };
+  }
+
+  return { decision: "allow" };
 }
 
-function hookSubagentStop(payload) {
-  const root = projectDir(payload);
-  const team = loadTeam(root);
-  const config = team.settings;
-  const w = findWarden(team, payload.agent_type);
-  if (!w) return;
-  const report = extractBlock(lastAssistantText(payload), "upward-report", "last");
-  const errs = validateReport(report, config);
-  const base = { session_id: payload.session_id, agent_id: payload.agent_id, warden: w.name };
-  if (errs.length && !payload.stop_hook_active && config.mode === "enforce") {
-    record(root, config, { ...base, event: "report-rejected", problems: errs });
-    process.stdout.write(JSON.stringify({ decision: "block", reason: `Your UpwardReport is invalid:\n- ${errs.join("\n- ")}\nEnd your response with a corrected \`upward-report:\` YAML block (see the upward-report skill). Do not redo the work.` }));
-    return;
-  }
-  record(root, config, {
-    ...base, event: "report", valid: errs.length === 0,
-    status: report?.status ?? null, confidence: typeof report?.confidence === "number" ? report.confidence : null,
-    escalation: report?.["escalation-required"] === true, anchors: toList(report?.["evidence-anchors"]).length,
-  });
+/** Run the full hook pipeline: normalize → evaluatePolicy → formatHookResponse. */
+export function handleHook(hookEvent, payload, { harness = "claude", root = null } = {}) {
+  const canonical = normalizeHookEvent(harness, hookEvent, payload);
+  const projectRoot = root ? resolve(root) : projectDir(payload);
+  const decision = evaluatePolicy(canonical, projectRoot, { harness });
+  const response = formatHookResponse(harness, hookEvent, decision);
+  return { canonical, decision, response };
 }
 
 // ─── Doctor ──────────────────────────────────────────────────────────────────
@@ -643,11 +1164,13 @@ export function doctor(root, { today = new Date().toISOString().slice(0, 10) } =
   const agents = team.agents.filter((a) => lintPlugin || !a.bundled);
   const findings = [];
   const add = (level, agent, msg) => findings.push({ level, agent, msg });
-  for (const p of team.problems) add("error", CONFIG_PATH, p);
+  for (const p of team.problems) add("error", team.configPath, p);
+  if (team.shadowedConfigs.length)
+    add("info", team.configPath, `shadowing ${team.shadowedConfigs.join(", ")} (priority: ${CONFIG_PATHS.join(" → ")})`);
   if (existsSync(join(root, ".wardens", "config.json")))
-    add("error", ".wardens/config.json", `superseded by ${CONFIG_PATH} — run \`warden migrate\``);
+    add("error", ".wardens/config.json", `superseded by ${team.configPath} — run \`warden migrate\``);
   if (!team.exists && !lintPlugin)
-    add(hasLegacyConfig(root, team) ? "error" : "info", CONFIG_PATH, hasLegacyConfig(root, team) ? "missing, but v0.2 warden config was found — run `warden migrate`" : "missing — run `warden init` to start a team");
+    add(hasLegacyConfig(root, team) ? "error" : "info", team.configPath, hasLegacyConfig(root, team) ? "missing, but v0.2 warden config was found — run `warden migrate`" : `missing (checked ${CONFIG_PATHS.join(", ")}) — run \`warden init\` to start a team`);
   const files = trackedFiles(root);
   const lineCount = new Map();
 
@@ -661,7 +1184,13 @@ export function doctor(root, { today = new Date().toISOString().slice(0, 10) } =
   const agentNames = team.agents.map((a) => a.name);
   for (const w of wardens) {
     if (!w.agent && w.name in BUNDLED_WARDENS) continue; // the plugin provides this agent at runtime (CI may run the CLI alone)
-    if (!w.agent) { add("error", w.name, `declared in ${CONFIG_PATH} but there is no agent file .claude/agents/${w.name}.md${didYouMean(w.name, agentNames)}`); continue; }
+    if (!w.agent) {
+      const expected = team.configPath === CONFIG_PATH
+        ? `.claude/agents/${w.name}.md (or .agents/wardens/${w.name}.md)`
+        : team.settings.agentDirs.map((d) => `${d}/${w.name}.md`).join(" or ");
+      add("error", w.name, `declared in ${team.configPath} but there is no agent file ${expected}${didYouMean(w.name, agentNames)}`);
+      continue;
+    }
     if (w.kind === "domain" && !w.edit.length) add("error", w.name, "domain warden owns nothing — add `owns` globs (or an ownership-file row)");
     const tools = String(w.agent.data.tools || "");
     if (tools && w.edit.length && !/\b(Edit|Write|MultiEdit)\b/.test(tools)) add("warn", w.name, "owns paths but its agent has no Edit/Write tool");
@@ -671,10 +1200,10 @@ export function doctor(root, { today = new Date().toISOString().slice(0, 10) } =
   }
   for (const a of agents) {
     if (a.error) { add("error", a.name, `cannot parse: ${a.error}`); continue; }
-    if (a.legacyWarden) add("error", a.name, `has a v0.2 \`warden:\` frontmatter block — authority now lives in ${CONFIG_PATH}; run \`warden migrate\``);
+    if (a.legacyWarden) add("error", a.name, `has a v0.2 \`warden:\` frontmatter block — authority now lives in ${team.configPath}; run \`warden migrate\``);
     const isWarden = team.wardens.has(a.name);
     const looksLikeWarden = /-warden$|scribe$/.test(a.name) || /upward-report|mission-brief/i.test(a.body);
-    if (!isWarden && looksLikeWarden && !a.legacyWarden) add("warn", a.name, `looks like a warden but isn't declared in ${CONFIG_PATH} — its authority is not enforced`);
+    if (!isWarden && looksLikeWarden && !a.legacyWarden) add("warn", a.name, `looks like a warden but isn't declared in ${team.configPath} — its authority is not enforced`);
     if (!isWarden && !looksLikeWarden) continue;
     // Stale anchors: backticked repo paths (optionally :line) mentioned in the primer.
     const seen = new Set();
@@ -684,7 +1213,7 @@ export function doctor(root, { today = new Date().toISOString().slice(0, 10) } =
     for (const m of scanned.matchAll(/`([\w@.\-]+(?:\/[\w@.\-]+)+\.[A-Za-z]{1,6})(?::(\d+))?(?:-\d+)?`/g)) {
       const [, p, line] = m;
       if (seen.has(p + line)) continue; seen.add(p + line);
-      if (p.startsWith(".wardens/") || p === CONFIG_PATH) continue; // runtime state / the team file (validated separately)
+      if (p.startsWith(".wardens/") || CONFIG_PATHS.includes(p)) continue; // runtime state / the team file (validated separately)
       const hit = exists(p);
       if (!hit) { add("warn", a.name, `stale anchor: \`${p}\` not found`); continue; }
       if (line) {
@@ -694,13 +1223,13 @@ export function doctor(root, { today = new Date().toISOString().slice(0, 10) } =
     }
   }
   for (const owner of team.owned.keys())
-    if (!team.wardens.has(owner)) add("warn", "ownership-file", `names owner \`${owner}\`, which isn't declared in ${CONFIG_PATH} — its paths are unenforced`);
+    if (!team.wardens.has(owner)) add("warn", "ownership-file", `names owner \`${owner}\`, which isn't declared in ${team.configPath} — its paths are unenforced`);
   // Ownership overlap between domain wardens → ambiguous routing.
   const domain = wardens.filter((w) => w.kind === "domain");
   for (let x = 0; x < domain.length; x++) for (let y = x + 1; y < domain.length; y++)
     for (const ga of domain[x].edit) for (const gb of domain[y].edit)
       if (globsOverlap(ga, gb)) add("error", `${domain[x].name} × ${domain[y].name}`, `owned paths overlap (${ga} ∩ ${gb}) — routing is ambiguous`);
-  return { findings, wardens: wardens.length, agents: agents.length };
+  return { findings, wardens: wardens.length, agents: agents.length, config: team.exists ? team.configPath : null, agentDirs: team.settings.agentDirs, shadowedConfigs: team.shadowedConfigs };
 }
 
 // ─── wardens.yaml writing (init / new / migrate) ─────────────────────────────
@@ -723,12 +1252,12 @@ export function emitWarden(name, { kind = "domain", owns = [], run = null, expir
 }
 
 /** The canonical wardens.yaml text. `wardens` is always the last section, so `warden new` can append to it. */
-export function renderConfig({ mode = "warn", confidenceFloor = null, ledger = null, ownershipFile = null, agentDirs = null, neverRun = [], alwaysRun = [] } = {}, wardens = {}) {
+export function renderConfig({ mode = "warn", confidenceFloor = null, ledger = null, ownershipFile = null, agentDirs = null, neverRun = [], alwaysRun = [], primerDir = ".claude/agents" } = {}, wardens = {}) {
   const out = [
     `# yaml-language-server: $schema=${SCHEMA_URL}`,
     "#",
     "# The warden team for this repo: who owns what, and what each may run. One file, committed.",
-    "# Agent prompts (domain primers) live in .claude/agents/<name>.md. Runtime state lives in .wardens/ (gitignored).",
+    `# Agent prompts (domain primers) live in ${primerDir}/<name>.md. Runtime state lives in .wardens/ (gitignored).`,
     "# Docs: https://github.com/tylerjrbuell/wardens",
     "version: 1",
     "",
@@ -772,14 +1301,49 @@ function ensureGitignored(root) {
   return true;
 }
 
-/** `warden init`: write a commented starter wardens.yaml and gitignore .wardens/. */
-export function initTeam(root, { mode = "warn" } = {}) {
-  const file = join(root, CONFIG_PATH);
-  if (existsSync(file)) throw new Error(`${CONFIG_PATH} already exists`);
+export const INIT_HARNESSES = ["claude", "antigravity", "generic"];
+
+function renderAntigravityHooks() {
+  return JSON.stringify({
+    wardens: {
+      PreToolUse: [
+        {
+          matcher: "edit_file|write_file|run_command|invoke_subagent",
+          hooks: [
+            { type: "command", command: "warden hook pre-tool --harness antigravity", timeout: 10 },
+          ],
+        },
+      ],
+      Stop: [
+        { type: "command", command: "warden hook subagent-stop --harness antigravity", timeout: 10 },
+      ],
+    },
+  }, null, 2) + "\n";
+}
+
+/** `warden init`: write a commented starter wardens.yaml (+ hooks for antigravity) and gitignore .wardens/. */
+export function initTeam(root, { mode = "warn", harness = "claude" } = {}) {
+  if (!INIT_HARNESSES.includes(harness)) {
+    throw new Error(`--harness must be ${INIT_HARNESSES.join(" | ")} (got ${JSON.stringify(harness)})`);
+  }
+  const configPath = harness === "claude" ? CONFIG_PATH : harness === "antigravity" ? ".agents/wardens.yaml" : "wardens.yaml";
+  const primerDir = harness === "claude" ? ".claude/agents" : ".agents/wardens";
+  const file = join(root, configPath);
+  if (existsSync(file)) throw new Error(`${configPath} already exists`);
   if (hasLegacyConfig(root)) throw new Error("this repo has v0.2 warden config — run `warden migrate` instead of `init`");
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, renderConfig({ mode }));
-  return { file, gitignored: ensureGitignored(root) };
+  writeFileSync(file, renderConfig({ mode, primerDir }));
+  let hooksFile = null;
+  let createdHooks = false;
+  if (harness === "antigravity") {
+    hooksFile = join(root, ".agents", "hooks.json");
+    if (!existsSync(hooksFile)) {
+      mkdirSync(dirname(hooksFile), { recursive: true });
+      writeFileSync(hooksFile, renderAntigravityHooks());
+      createdHooks = true;
+    }
+  }
+  return { file, configPath, harness, hooksFile, createdHooks, gitignored: ensureGitignored(root) };
 }
 
 /** `warden new`: append a warden to wardens.yaml and create its agent file if there isn't one. */
@@ -787,17 +1351,24 @@ export function addWarden(root, name, { kind = "domain", owns = [], run = null }
   if (!/^[a-z][a-z0-9-]*$/.test(name)) throw new Error("warden names are kebab-case, e.g. api-warden");
   if (!KINDS.includes(kind)) throw new Error(`--kind must be ${KINDS.join(" | ")}`);
   if (kind === "domain" && !owns.length) throw new Error("a domain warden needs at least one --owns glob");
-  const file = join(root, CONFIG_PATH);
+  const resolved = resolveConfigPath(root);
+  let file = resolved.file;
+  let configPath = resolved.path;
   let created = false;
-  if (!existsSync(file)) { initTeam(root, {}); created = true; }
+  if (!resolved.exists) {
+    const init = initTeam(root, {});
+    file = init.file;
+    configPath = init.configPath;
+    created = true;
+  }
   const before = loadTeam(root);
-  if (isMap(before.raw.wardens) && name in before.raw.wardens) throw new Error(`${name} is already declared in ${CONFIG_PATH}`);
+  if (isMap(before.raw.wardens) && name in before.raw.wardens) throw new Error(`${name} is already declared in ${configPath}`);
   const entry = emitWarden(name, { kind, owns, run });
   const original = readFileSync(file, "utf8");
   let text = original;
   const tops = [...text.matchAll(/^([A-Za-z][\w-]*):/gm)].map((m) => m[1]);
   if (!tops.includes("wardens")) text = text.trimEnd() + "\n\nwardens:\n";
-  else if (tops.at(-1) !== "wardens") throw new Error(`\`wardens:\` isn't the last section of ${CONFIG_PATH}, so it can't be appended to safely. Add this under \`wardens:\` yourself:\n\n${entry}`);
+  else if (tops.at(-1) !== "wardens") throw new Error(`\`wardens:\` isn't the last section of ${configPath}, so it can't be appended to safely. Add this under \`wardens:\` yourself:\n\n${entry}`);
   text = text.replace(/^wardens:[ \t]*\{\s*\}[ \t]*$/m, "wardens:");
   writeFileSync(file, text.trimEnd() + "\n" + (text.trimEnd().endsWith("wardens:") ? "" : "\n") + entry);
   const after = loadTeam(root);
@@ -810,13 +1381,16 @@ export function addWarden(root, name, { kind = "domain", owns = [], run = null }
   let createdAgent = false;
   if (!agentFile) {
     const tpl = join(PLUGIN_ROOT, "templates", `${kind}.md`);
-    agentFile = join(root, after.settings.agentDirs[0] || ".claude/agents", `${name}.md`);
+    const targetDir = Array.isArray(after.raw["agent-dirs"]) && after.settings.agentDirs[0]
+      ? after.settings.agentDirs[0]
+      : configPath === CONFIG_PATH ? ".claude/agents" : ".agents/wardens";
+    agentFile = join(root, targetDir, `${name}.md`);
     const scope = owns.map((g) => `\`${g}\``).join(", ") || "its reports";
     mkdirSync(dirname(agentFile), { recursive: true });
     writeFileSync(agentFile, readFileSync(tpl, "utf8").replaceAll("{{name}}", name).replaceAll("{{owns}}", scope));
     createdAgent = true;
   }
-  return { file, created, agentFile, createdAgent };
+  return { file, configPath, created, agentFile, createdAgent };
 }
 
 /** Remove a top-level `warden:` block from an agent file's frontmatter (v0.2 → v0.3). */
@@ -895,39 +1469,79 @@ export function teamRows(team) {
 
 // ─── CLI ─────────────────────────────────────────────────────────────────────
 
+const BOOL_FLAGS = new Set(["staged", "json", "strict", "verbose", "dry-run"]);
+
 function flags(argv) {
   const out = { _: [] };
   for (let k = 0; k < argv.length; k++) {
     const a = argv[k];
-    if (a.startsWith("--")) {
-      const key = a.slice(2), val = argv[k + 1] && !argv[k + 1].startsWith("--") ? argv[++k] : true;
+    if (a.startsWith("--") && a.length > 2) {
+      const eq = a.indexOf("=");
+      let key, val;
+      if (eq >= 0) {
+        key = a.slice(2, eq);
+        val = a.slice(eq + 1);
+      } else {
+        key = a.slice(2);
+        val = !BOOL_FLAGS.has(key) && argv[k + 1] && !argv[k + 1].startsWith("--") ? argv[++k] : true;
+      }
       out[key] = key in out ? [].concat(out[key], val) : val;
     } else out._.push(a);
   }
   return out;
 }
 
+function readInputSource(arg, root) {
+  if (arg === "-") return readStdin();
+  const candidates = isAbsolute(arg) ? [arg] : [resolve(process.cwd(), arg), resolve(root, arg)];
+  for (const p of candidates) {
+    if (existsSync(p)) return readFileSync(p, "utf8");
+  }
+  throw new UsageError(`file not found: ${arg}`);
+}
+
+function usageText() {
+  const lines = readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n").slice(1);
+  const out = [];
+  for (const l of lines) {
+    if (!l.startsWith("//")) break;
+    out.push(l.replace(/^\/\/ ?/, ""));
+  }
+  return out.join("\n");
+}
+
 function main(argv) {
   const [cmd, ...rest] = argv;
   const f = flags(rest);
-  const root = resolve(f.root || process.env.CLAUDE_PROJECT_DIR || process.cwd());
+  const root = resolve(f.root || process.env.WARDEN_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR || process.cwd());
+  const sessionId = typeof f.session === "string" ? f.session : (process.env.WARDEN_SESSION_ID || process.env.CLAUDE_SESSION_ID || "cli");
   switch (cmd) {
     case "hook": {
+      const harness = typeof f.harness === "string" ? f.harness : "claude";
+      if (!HARNESSES[harness]) {
+        console.error(`✗ unknown harness "${harness}" (supported: ${Object.keys(HARNESSES).join(", ")})`);
+        return 2;
+      }
+      const hookEvent = canonicalHookEvent(f._[0]);
       let payload = {};
       try { payload = JSON.parse(readStdin() || "{}"); } catch { return 0; }
       try {
-        if (f._[0] === "pre-tool") hookPreTool(payload);
-        else if (f._[0] === "subagent-stop") hookSubagentStop(payload);
+        if (hookEvent === "pre-tool" || hookEvent === "subagent-stop") {
+          const { response } = handleHook(hookEvent, payload, { harness, root: f.root || null });
+          if (response != null) process.stdout.write(JSON.stringify(response));
+        }
       } catch (e) {
-        record(projectDir(payload), loadTeam(projectDir(payload)).settings, { event: "hook-error", hook: f._[0], error: String(e?.stack || e) });
+        const errRoot = f.root ? resolve(f.root) : projectDir(payload);
+        record(errRoot, loadTeam(errRoot).settings, { event: "hook-error", harness, hook: hookEvent, error: String(e?.stack || e) });
       }
       return 0; // fail open
     }
     case "init": {
       try {
         const mode = f.mode === "enforce" ? "enforce" : "warn";
-        const { file, gitignored } = initTeam(root, { mode });
-        console.log(`created ${relative(root, file)} (mode: ${mode})${gitignored ? "\nadded .wardens/ to .gitignore" : ""}`);
+        const harness = typeof f.harness === "string" ? f.harness : "claude";
+        const r = initTeam(root, { mode, harness });
+        console.log(`created ${relative(root, r.file)} (mode: ${mode}, harness: ${r.harness})${r.createdHooks ? `\ncreated ${relative(root, r.hooksFile)}` : ""}${r.gitignored ? "\nadded .wardens/ to .gitignore" : ""}`);
         console.log(`next: warden new <name> --owns "<glob>" --run "<test command>"`);
         return 0;
       } catch (e) { console.error(`✗ ${e.message}`); return 1; }
@@ -939,8 +1553,8 @@ function main(argv) {
       const run = f.run ?? f.test;
       try {
         const r = addWarden(root, name, { kind: f.kind || "domain", owns, run: run == null ? null : [].concat(run) });
-        if (r.created) console.log(`created ${CONFIG_PATH}`);
-        console.log(`added ${name} to ${CONFIG_PATH}`);
+        if (r.created) console.log(`created ${r.configPath}`);
+        console.log(`added ${name} to ${r.configPath}`);
         console.log(r.createdAgent ? `created ${relative(root, r.agentFile)}: write its domain primer, then run \`warden doctor\`` : `using existing agent ${relative(root, r.agentFile)}`);
         return 0;
       } catch (e) { console.error(`✗ ${e.message}`); return 1; }
@@ -948,9 +1562,12 @@ function main(argv) {
     case "team": {
       const team = loadTeam(root);
       const rows = teamRows(team);
-      if (f.json) { console.log(JSON.stringify({ config: team.exists ? CONFIG_PATH : null, settings: team.settings, wardens: rows, problems: team.problems }, null, 2)); return 0; }
+      if (f.json) {
+        console.log(JSON.stringify({ config: team.exists ? team.configPath : null, agentDirs: team.settings.agentDirs, shadowedConfigs: team.shadowedConfigs, settings: team.settings, wardens: rows, problems: team.problems }, null, 2));
+        return 0;
+      }
       const s = team.settings;
-      console.log(`${team.exists ? CONFIG_PATH : "(no wardens.yaml; bundled defaults only)"} · mode: ${s.mode} · confidence floor: ${s.confidenceFloor}${s.ownershipFile ? ` · ownership-file: ${s.ownershipFile}` : ""}\n`);
+      console.log(`${team.exists ? team.configPath : "(no wardens.yaml; bundled defaults only)"} · mode: ${s.mode} · confidence floor: ${s.confidenceFloor} · primers: ${s.agentDirs.join(", ")}${s.ownershipFile ? ` · ownership-file: ${s.ownershipFile}` : ""}\n`);
       const pct = (x) => (x == null ? "—" : `${Math.round(x * 100)}%`);
       const owns = (r) => (r.owns.length ? r.owns[0] + (r.owns.length > 1 ? ` +${r.owns.length - 1}` : "") : "—");
       const width = Math.max(14, ...rows.map((r) => r.name.length)) + 2;
@@ -959,7 +1576,8 @@ function main(argv) {
       for (const r of rows)
         console.log(r.name.padEnd(width) + r.kind.padEnd(12) + owns(r).padEnd(ownsWidth) + (r.run == null ? "any" : String(r.run.length)).padEnd(6) + String(r.missions).padEnd(10) + pct(r.firstPass).padEnd(10) + (r.agent ?? "✗ missing agent file") + (r.expires ? `  · pilot until ${r.expires}` : ""));
       console.log(`\nnever-run: ${s.neverCommands.join(", ")}`);
-      if (team.problems.length || !team.exists) console.log(`\n${team.problems.length ? `${team.problems.length} config problem(s)` : `no ${CONFIG_PATH}`}: run \`warden doctor\``);
+      if (team.shadowedConfigs.length) console.log(`shadowed configs: ${team.shadowedConfigs.join(", ")}`);
+      if (team.problems.length || !team.exists) console.log(`\n${team.problems.length ? `${team.problems.length} config problem(s)` : `no wardens.yaml found (${CONFIG_PATHS.join(", ")})`}: run \`warden doctor\``);
       return 0;
     }
     case "migrate": {
@@ -977,6 +1595,41 @@ function main(argv) {
         return 0;
       } catch (e) { console.error(`✗ ${e.message}`); return 1; }
     }
+    case "check-brief": {
+      const src = f._[0];
+      if (!src) { console.error("usage: warden check-brief <file|-> [--warden <name>] [--json]"); return 2; }
+      try {
+        const text = readInputSource(src, root);
+        const r = checkBrief(root, text, { warden: typeof f.warden === "string" ? f.warden : null, sessionId });
+        if (f.json) { console.log(JSON.stringify(r, null, 2)); return r.ok ? 0 : 1; }
+        if (r.ok) { console.log(`✓ valid brief${r.warden ? ` (${r.warden})` : ""}`); return 0; }
+        for (const e of r.problems) console.log(`✗ ${e}`);
+        return 1;
+      } catch (e) { console.error(`✗ ${e.message}`); return e.exitCode ?? 1; }
+    }
+    case "check-diff": {
+      if (typeof f.warden !== "string") { console.error("usage: warden check-diff --warden <name> [--staged] [--base <ref>] [--json]"); return 2; }
+      try {
+        const r = checkDiff(root, { warden: f.warden, staged: !!f.staged, base: typeof f.base === "string" ? f.base : null, sessionId });
+        if (f.json) { console.log(JSON.stringify(r, null, 2)); return r.ok ? 0 : 1; }
+        if (r.clean) { console.log(`✓ diff within ${r.warden} authority (${r.files.length} file(s) checked)`); return 0; }
+        for (const p of r.violations) console.log(`✗ ${p} is outside ${r.warden} edit authority [${r.owns.join(", ") || "none"}]`);
+        if (!r.enforced) console.log(`! warn mode: recorded ${r.violations.length} violation(s) without failing`);
+        return r.ok ? 0 : 1;
+      } catch (e) { console.error(`✗ ${e.message}`); return e.exitCode ?? 1; }
+    }
+    case "check-report": {
+      const src = f._[0];
+      if (!src) { console.error("usage: warden check-report <file|-> [--warden <name>] [--json]"); return 2; }
+      try {
+        const text = readInputSource(src, root);
+        const r = checkReport(root, text, { warden: typeof f.warden === "string" ? f.warden : null, sessionId });
+        if (f.json) { console.log(JSON.stringify(r, null, 2)); return r.ok ? 0 : 1; }
+        if (r.ok) { console.log(`✓ valid report${r.warden ? ` (${r.warden})` : ""}`); return 0; }
+        for (const e of r.problems) console.log(`✗ ${e}`);
+        return 1;
+      } catch (e) { console.error(`✗ ${e.message}`); return e.exitCode ?? 1; }
+    }
     case "check": {
       const text = readStdin();
       const kind = f._[0];
@@ -990,7 +1643,8 @@ function main(argv) {
       return 1;
     }
     case "doctor": {
-      const { findings, wardens, agents } = doctor(root, { today: f.today });
+      const { findings, wardens, agents, config, agentDirs } = doctor(root, { today: f.today });
+      console.log(`config: ${config ?? "(none; bundled defaults only)"} · primers: ${agentDirs.join(", ")}`);
       const icon = { error: "✗", warn: "!", info: "·" };
       for (const x of findings.filter((x) => f.verbose || x.level !== "info")) console.log(`${icon[x.level]} [${x.agent}] ${x.msg}`);
       const errors = findings.filter((x) => x.level === "error").length;
@@ -1020,7 +1674,7 @@ function main(argv) {
       return bad ? 1 : 0;
     }
     default:
-      console.log(readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n").slice(1, 18).map((l) => l.replace(/^\/\/ ?/, "")).join("\n"));
+      console.log(usageText());
       return cmd ? 2 : 0;
   }
 }

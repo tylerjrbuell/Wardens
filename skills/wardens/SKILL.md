@@ -11,8 +11,8 @@ The CLI is `bin/warden.mjs` at the plugin root, two directories above this skill
 
 | Path | Holds | Git |
 |---|---|---|
-| `.claude/wardens.yaml` | **The team**: every warden's `kind`, `owns`, `run`, `expires`, plus team settings | commit |
-| `.claude/agents/<name>.md` | Each warden's prompt: name, description, tools, and its domain primer | commit |
+| `wardens.yaml`, `.agents/wardens.yaml`, or `.claude/wardens.yaml` | **The team** (resolved in that priority order): every warden's `kind`, `owns`, `run`, `expires`, plus team settings | commit |
+| `.agents/wardens/<name>.md` or `.claude/agents/<name>.md` | Each warden's prompt: name, description, tools, and its domain primer (resolved in that order) | commit |
 | `.wardens/` | Runtime state: the outcome ledger | gitignored |
 
 Authority (what the hooks enforce) is only ever in `wardens.yaml`. Agent files hold prose for the model.
@@ -21,13 +21,17 @@ Authority (what the hooks enforce) is only ever in `wardens.yaml`. Agent files h
 
 | Command | Use |
 |---|---|
-| `warden init [--mode warn\|enforce]` | Create a commented `.claude/wardens.yaml` (default `warn`) and gitignore `.wardens/` |
-| `warden new <name> --owns "<glob>" [--owns …] [--run "<cmd>" …] [--kind domain\|specialist]` | Append a warden to `wardens.yaml`. Creates `.claude/agents/<name>.md` from a template, or **keeps an existing agent file**, so promoting a subagent you already have is one command |
-| `warden team [--json]` | The roster: kind, owned globs, number of allowed commands, missions and first-pass rate from the ledger, agent file |
+| `warden init [--mode warn\|enforce] [--harness claude\|antigravity\|generic]` | Create a commented starter `wardens.yaml` (default `warn`, `--harness claude` → `.claude/wardens.yaml`, `antigravity` → `.agents/wardens.yaml` + `.agents/hooks.json`, `generic` → `wardens.yaml`) and gitignore `.wardens/` |
+| `warden new <name> --owns "<glob>" [--owns …] [--run "<cmd>" …] [--kind domain\|specialist]` | Append a warden to `wardens.yaml`. Creates its primer from a template (`.claude/agents/<name>.md` or `.agents/wardens/<name>.md`), or **keeps an existing agent file**, so promoting a subagent you already have is one command |
+| `warden team [--json]` | The roster: resolved config & primer dirs, kind, owned globs, number of allowed commands, missions and first-pass rate from the ledger, agent file |
 | `warden route <path…>` | Who owns a path. Exits 1 for unowned or ambiguous paths |
-| `warden doctor [--strict]` | Lint the team: unknown keys (with did-you-mean), bad values, declared wardens without agent files, agents that look like wardens but aren't declared, owned-path overlaps, expired pilots, stale primer anchors. Exits 1 on errors (or warnings with `--strict`). Put it in CI |
+| `warden doctor [--strict]` | Lint the team: resolved config & primers, unknown keys (with did-you-mean), bad values, declared wardens without agent files, agents that look like wardens but aren't declared, owned-path overlaps, expired pilots, stale primer anchors. Exits 1 on errors (or warnings with `--strict`). Put it in CI |
 | `warden stats [--json]` | Per-warden dispatches, first-pass completion, retries, rejected briefs, guard denials, malformed reports, mean confidence |
-| `warden check brief --warden <name> < file` / `warden check report < file` | Validate a contract block by hand |
+| `warden check-brief <file\|-> [--warden <name>]` | Standalone gate: validate a MissionBrief against authority bounds and record to `.wardens/ledger.jsonl` |
+| `warden check-diff --warden <name> [--staged] [--base <ref>]` | Standalone gate: check changed files in git diff against a warden's `owns` globs (exits 1 in `enforce` mode) and record to `.wardens/ledger.jsonl` |
+| `warden check-report <file\|-> [--warden <name>]` | Standalone gate: validate an UpwardReport (including confidence-floor verification) and record to `.wardens/ledger.jsonl` |
+| `warden hook pre-tool\|subagent-stop [--harness claude\|antigravity\|cursor\|opencode]` | Harness hook adapter (defaults to `claude`) |
+| `warden check brief --warden <name> < file` / `warden check report < file` | Validate a contract block by hand without writing to the ledger |
 | `warden migrate [--dry-run]` | v0.2 → v0.3: fold `warden:` frontmatter blocks and `.wardens/config.json` into `wardens.yaml` |
 
 ## `.claude/wardens.yaml`

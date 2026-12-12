@@ -4,7 +4,7 @@ description: Cross-cutting specialist that investigates, measures, or audits and
 tools: Read, Write, Grep, Glob, Bash
 ---
 
-<!-- Authority (what I own and may run) lives in .claude/wardens.yaml under `wardens.{{name}}`. This file is my prompt. -->
+<!-- Authority (what I own and may run) lives in wardens.yaml under `wardens.{{name}}`. This file is my prompt. -->
 
 # {{name}}
 
