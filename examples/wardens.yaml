@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://raw.githubusercontent.com/tylerjrbuell/wardens/main/schema/wardens.schema.json
 #
 # A complete team for a repo with a Python API, a web app, a database, Terraform, and docs.
-# Copy to .claude/wardens.yaml and copy the agents you keep from examples/agents/ to .claude/agents/.
+# Copy to wardens.yaml (or .agents/wardens.yaml, .claude/wardens.yaml) and copy the agents you keep from examples/agents/ to .agents/wardens/ (or .claude/agents/).
 version: 1
 
 mode: enforce          # start new teams with `warn` for a week, then switch
@@ -83,7 +83,7 @@ wardens:
       - npm view
       - git tag --list
 
-  # ── bundled with the plugin: retarget their output directories ─────────
+  # ── bundled wardens: retarget their output directories ──────────────────
   debrief-scribe:
     owns:
       - docs/debriefs/**

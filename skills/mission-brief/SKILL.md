@@ -1,6 +1,6 @@
 ---
 name: mission-brief
-description: Compose the MissionBrief YAML block that must open every dispatch to a warden (any subagent declared in `.claude/wardens.yaml`). Use BEFORE calling the Agent tool on a warden, and when re-dispatching after a failed UpwardReport. The wardens dispatch hook rejects briefs that are missing fields, vague, over the retry budget, or that widen the warden's authority.
+description: Compose the MissionBrief YAML block that must open every dispatch to a warden (any subagent declared in `wardens.yaml`, `.agents/wardens.yaml`, or `.claude/wardens.yaml`). Use BEFORE dispatching a warden, and when re-dispatching after a failed UpwardReport. The dispatch hook and `warden check-brief` reject briefs that are missing fields, vague, over the retry budget, or that widen the warden's authority.
 ---
 
 # MissionBrief — intent in
@@ -9,7 +9,7 @@ Commander's intent for one bounded mission: what done looks like, why it matters
 
 ## Format
 
-Put this block at the very top of the Agent `prompt` (a fenced ```yaml block is fine). Values are plain strings or `-` lists of strings.
+Put this block at the very top of the subagent dispatch prompt (a fenced ```yaml block is fine). Values are plain strings or `-` lists of strings.
 
 ```yaml
 mission-brief:
@@ -35,10 +35,10 @@ mission-brief:
     - <action>
 ```
 
-## Rules the hook enforces (dispatch is denied otherwise)
+## Rules enforced by the dispatch hook and `warden check-brief`
 
 1. `end-state`, `why`, `success-criteria`, `authority-bounds.paths` are present and are not `TBD`/`TODO`/`???`.
-2. Every `authority-bounds.paths` glob sits inside the warden's `owns` in `.claude/wardens.yaml`. **A brief can narrow authority, never widen it.** If the work needs paths the warden doesn't own, run `warden route <path>` and dispatch the owner, or split the mission.
+2. Every `authority-bounds.paths` glob sits inside the warden's `owns` in `wardens.yaml` (or `.agents/wardens.yaml` / `.claude/wardens.yaml`). **A brief can narrow authority, never widen it.** If the work needs paths the warden doesn't own, run `warden route <path>` and dispatch the owner, or split the mission.
 3. `key-tasks` has ≤ 5 items.
 4. `attempt ≤ 1 + retries-allowed`. When the budget is spent you escalate to the user. You don't re-dispatch.
 
@@ -77,4 +77,4 @@ mission-brief:
   retries-allowed: 2
 ```
 
-Validate by hand: `warden check brief --warden <name> < brief.md`.
+Validate and record to the shared ledger: `warden check-brief brief.md --warden <name>` (or dry-check without ledger write: `warden check brief --warden <name> < brief.md`).

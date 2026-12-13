@@ -10,7 +10,7 @@ You're the commander. Wardens own their domains; you own the mission as a whole.
 ## 1. Route
 
 ```bash
-node <plugin>/bin/warden.mjs route <path> [<path>...]
+node <wardens-root>/bin/warden.mjs route <path> [<path>...]
 ```
 
 - **One owner:** dispatch that warden.
@@ -20,13 +20,13 @@ node <plugin>/bin/warden.mjs route <path> [<path>...]
 
 ## 2. Dispatch
 
-Write the brief with the **mission-brief** skill and put it at the top of the Agent prompt. The dispatch hook denies invalid briefs and records valid ones in the ledger.
+Write the brief with the **mission-brief** skill and put it at the top of the subagent dispatch prompt. The dispatch hook (or `warden check-brief <file|-> --warden <name>` in hookless runtimes such as Codex or CI) denies invalid briefs and records valid ones in the shared ledger.
 
 ## 3. Act on the UpwardReport (deterministic — no extra LLM review)
 
 | Report | Your action |
 |---|---|
-| `completed`, confidence ≥ 0.7 | **Verify:** re-run the brief's success criteria yourself, and check that `git diff --name-only` is inside the brief's paths. Pass → integrate. |
+| `completed`, confidence ≥ 0.7 | **Verify:** re-run the brief's success criteria yourself, and check edits stay inside authority (`warden check-diff --warden <name>` or `git diff --name-only`). In hookless runtimes, also run `warden check-report <file|-> --warden <name>`. Pass → integrate. |
 | `completed`, confidence < 0.7 | Verify as above. If the change adds a mechanism or a default-on behavior, send it to `evidence-warden` before you integrate. Otherwise accept with the low confidence disclosed. **Never** re-prompt the warden for self-review. |
 | `failed`, retries remain | Re-dispatch the same mission: `attempt + 1`, the report's `blockers` copied into `prior-blockers`, and `key-tasks` adjusted. |
 | `failed`, retries exhausted, or `escalation-required` | Escalate to the user with the blockers. Don't retry silently. |

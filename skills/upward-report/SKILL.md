@@ -1,6 +1,6 @@
 ---
 name: upward-report
-description: Mandatory closing block for every warden response, and the input the parent routes on. Use when you are a warden finishing (or stopping) a mission, or when you are the parent reading a warden's result. The wardens SubagentStop hook sends the warden back once if the block is missing or invalid.
+description: Mandatory closing block for every warden response, and the input the parent routes on. Use when you are a warden finishing (or stopping) a mission, or when you are the parent reading a warden's result. Stop hooks (`--harness`) and `warden check-report` reject missing or invalid reports.
 ---
 
 # UpwardReport — truth out
@@ -47,7 +47,7 @@ upward-report:
 | 0.4 – 0.7 | Partially verified |
 | < 0.4 | Not verified |
 
-The hook rejects confidence ≥ 0.7 with an empty `verification`. If you don't have the evidence, don't claim the confidence.
+The stop hook and `warden check-report` reject confidence ≥ 0.7 (or the configured `confidence-floor`) with an empty `verification`. If you don't have the evidence, don't claim the confidence.
 
 ## Rules for the warden
 
@@ -60,4 +60,4 @@ The hook rejects confidence ≥ 0.7 with an empty `verification`. If you don't h
 
 Route the report with the **dispatch** skill's FSM. Never answer a report by asking the same warden to "double-check its work". That self-review loop costs tokens and adds no signal. Re-run the deterministic gates yourself.
 
-Validate by hand: `warden check report < response.md`.
+Validate and record to the shared ledger: `warden check-report response.md --warden <name>` (or dry-check without ledger write: `warden check report < response.md`).

@@ -2,7 +2,7 @@
   "name": "wardens",
   "version": "0.3.0",
   "private": true,
-  "description": "Extreme-ownership agent teams for Claude Code: bounded subagents (wardens) with hook-enforced path authority, MissionBrief-in / UpwardReport-out contracts, evidence-backed confidence, and an outcome ledger.",
+  "description": "Extreme-ownership agent teams for Claude Code, Antigravity, Codex, Cursor, OpenCode, and any CLI/CI agent runtime: bounded subagents (wardens) with enforced path authority, MissionBrief-in / UpwardReport-out contracts, evidence-backed confidence, and a worktree-persistent outcome ledger.",
   "type": "module",
   "bin": {
     "warden": "bin/warden.mjs"
@@ -17,6 +17,12 @@
   "keywords": [
     "claude-code",
     "claude-code-plugin",
+    "antigravity",
+    "codex",
+    "cursor",
+    "opencode",
+    "provider-agnostic",
+    "worktrees",
     "subagents",
     "multi-agent",
     "agent-teams",

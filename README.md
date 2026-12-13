@@ -2,10 +2,11 @@
 
 <h1 align="center">Wardens</h1>
 
-<p align="center"><b>Extreme-ownership agent teams for Claude Code, Antigravity, and any agent runtime.</b><br>
+<p align="center"><b>Extreme-ownership agent teams for Claude Code, Antigravity, Codex, Cursor, OpenCode, and any CLI/CI agent runtime.</b><br>
 Bounded subagents that own a slice of your codebase, take a typed mission, stay inside their authority, and report the truth back.</p>
 
 <p align="center">
+<img alt="provider-agnostic" src="https://img.shields.io/badge/agents-provider--agnostic-4c6ef5">
 <img alt="Claude Code plugin" src="https://img.shields.io/badge/Claude%20Code-plugin-e07a1f">
 <img alt="zero dependencies" src="https://img.shields.io/badge/dependencies-0-2ea44f">
 <img alt="node 18+" src="https://img.shields.io/badge/node-18%2B-339933">
@@ -14,10 +15,10 @@ Bounded subagents that own a slice of your codebase, take a typed mission, stay 
 
 Subagents are powerful and unaccountable. You hand one a task string, it edits whatever it likes, maybe commits, and comes back with confident prose. **Wardens** turns them into a team with a chain of command:
 
-- **Every warden owns specific paths**, and hooks *deny* tool calls outside them. This isn't a prompt asking nicely.
+- **Every warden owns specific paths**, and hooks or CLI diff gates *deny* edits outside them. This isn't a prompt asking nicely.
 - **Every dispatch carries a MissionBrief**: end-state, why, bounds, success criteria, and retry budget. A vague or authority-widening brief never reaches the warden.
 - **Every result is an UpwardReport** with a typed status, and confidence has to be backed by verification. "Done! 0.95 confident" with no evidence gets sent back.
-- **Every mission is recorded**, so `warden stats` tells you which wardens earn their keep.
+- **Every mission is recorded** in a worktree-persistent ledger, so `warden stats` tells you which wardens earn their keep even across ephemeral git worktrees.
 
 ```
 parent --MissionBrief--> warden --guarded tools--> code
@@ -59,7 +60,7 @@ Your UpwardReport is invalid:
 
 Wardens came out of [reactive-agents-ts](https://github.com/tylerjrbuell/reactive-agents-ts), where ten of them handled **166 logged missions** between May and November 2026. This pack generalizes the system and fixes what that run exposed: authority that existed only in prose, a lift evaluation that never ran, and primers that went stale. [docs/ORIGIN.md](docs/ORIGIN.md) has the evidence.
 
-> **Status: v0.3, alpha.** The contracts, CLI and hook logic are covered by tests. The hook payload fields come from the Claude Code hooks documentation, and their first live run is happening in reactive-agents-ts in `warn` mode. Expect sharp edges, and please report them.
+> **Status: v0.3, alpha.** The contracts, standalone CLI gates (`check-brief`, `check-diff`, `check-report`), `--harness` hook adapters (`claude`, `antigravity`, `cursor`, `opencode`), and shared git-worktree ledger are covered by automated tests. Expect sharp edges as harnesses evolve, and please report them.
 
 ## Why
 
@@ -67,9 +68,9 @@ Plain subagents are a work crew: you give them a task string, they edit whatever
 
 | Doctrine | Mechanism | Enforced by |
 |---|---|---|
-| Commander's intent | MissionBrief: end-state, why, key tasks, bounds, success criteria | Dispatch hook rejects missing, vague, or over-budget briefs |
-| Decentralized command | Each warden owns a set of globs, and a brief can only narrow it | Guard hook denies edits and redirects outside them, plus `never-run` commands |
-| Report truth upward | Typed status, with confidence tied to verification | Stop hook sends a warden back once if its report is missing or invalid |
+| Commander's intent | MissionBrief: end-state, why, key tasks, bounds, success criteria | Dispatch hook / `warden check-brief` rejects missing, vague, or over-budget briefs |
+| Decentralized command | Each warden owns a set of globs, and a brief can only narrow it | Guard hook / `warden check-diff` denies edits and redirects outside them, plus `never-run` commands |
+| Report truth upward | Typed status, with confidence tied to verification | Stop hook / `warden check-report` rejects missing or unverified reports |
 | Own the outcome | Deterministic parent FSM; no "review your own work" loops | `dispatch` skill |
 | After-action review | `debrief-scribe` turns missions into playbook changes | — |
 | Check the ego | `evidence-warden` vetoes "it's better" claims that lack a pre-stated A/B rule | — |
@@ -96,7 +97,7 @@ wardens.yaml (or .agents/wardens.yaml, or .claude/wardens.yaml)
 **Commit your config and primers; ignore `.wardens/`.** Authority (machine-enforced) lives in `wardens.yaml`. Knowledge (prose for the model) lives in the primer files. One diff shows every change to who may do what, and `warden doctor` and `warden team` report which config and primer directories are active.
 
 ```yaml
-# .claude/wardens.yaml
+# wardens.yaml (or .agents/wardens.yaml, or .claude/wardens.yaml)
 # yaml-language-server: $schema=https://raw.githubusercontent.com/tylerjrbuell/wardens/main/schema/wardens.schema.json
 version: 1
 
@@ -138,19 +139,30 @@ Typos don't fail silently. Each problem is reported and the rest of the file sti
 
 ```text
 $ warden doctor
-✗ [.claude/wardens.yaml] `wardens.api-warden`: unknown key `own` — did you mean `owns`?
+✗ [.agents/wardens.yaml] `wardens.api-warden`: unknown key `own` — did you mean `owns`?
 ```
 
 ## Install
 
-**For yourself:**
+**Any agent runtime (Antigravity, Codex, Cursor, OpenCode, generic CLI/CI):**
+
+Wardens is a single zero-dependency Node 18+ CLI (`bin/warden.mjs`) plus Markdown skills and templates. Clone the repo or fetch `bin/warden.mjs`:
+
+```bash
+git clone https://github.com/tylerjrbuell/wardens.git
+alias warden="node /path/to/wardens/bin/warden.mjs"
+```
+
+Then initialize for your harness (`warden init --harness antigravity`, `warden init --harness generic`, or `warden init` for Claude Code).
+
+**Claude Code plugin (personal):**
 
 ```bash
 /plugin marketplace add tylerjrbuell/wardens
 /plugin install wardens@wardens
 ```
 
-**For everyone working in a repo:** commit this to `.claude/settings.json`. Claude Code prompts each contributor to trust the marketplace the first time.
+**Claude Code plugin (team — commit to `.claude/settings.json`):** Claude Code prompts each contributor to trust the marketplace the first time.
 
 ```json
 {
@@ -159,42 +171,43 @@ $ warden doctor
 }
 ```
 
-The plugin ships:
+What ships in the repo / plugin:
 
-- **Hooks:** dispatch gate, authority guard, report gate, and ledger. They act only on agents declared in `wardens.yaml`, so your other subagents are untouched.
+- **The `warden` CLI (`bin/warden.mjs`):** one zero-dependency file (Node 18+) providing team management, `doctor`, `stats`, standalone CLI gates (`check-brief`, `check-diff`, `check-report`), and `--harness` hook adapters.
+- **Hooks:** dispatch gate, authority guard, report gate, and worktree-persistent ledger for Claude Code (auto-wired via the plugin) plus `--harness antigravity`, `cursor`, and `opencode`. They act only on agents declared in `wardens.yaml`, so your other subagents are untouched.
 - **Skills:** `mission-brief`, `upward-report`, `dispatch` (the parent playbook), and `wardens` (admin).
-- **Agents:** `debrief-scribe` and `evidence-warden`, with defaults you can override in `wardens.yaml`.
-- **The `warden` CLI:** `bin/warden.mjs`, one file with no dependencies. It needs Node 18+.
+- **Bundled agents:** `debrief-scribe` and `evidence-warden`, with defaults you can override in `wardens.yaml`.
 
 ## Quick start
 
 ```bash
-alias warden="node /path/to/wardens/bin/warden.mjs"   # the plugin's directory, or a clone of this repo
+alias warden="node /path/to/wardens/bin/warden.mjs"   # a clone of this repo, or the Claude Code plugin directory
 ```
 
 ```text
-$ warden init
-created .claude/wardens.yaml (mode: warn)
+$ warden init --harness antigravity   # or --harness generic (wardens.yaml), or default --harness claude (.claude/wardens.yaml)
+created .agents/wardens.yaml (mode: warn, harness: antigravity)
+created .agents/hooks.json
 added .wardens/ to .gitignore
 
 $ warden new api-warden --owns "services/api/**" --run "pytest services/api" --run "ruff check services/api"
-added api-warden to .claude/wardens.yaml
-created .claude/agents/api-warden.md: write its domain primer, then run `warden doctor`
+added api-warden to .agents/wardens.yaml
+created .agents/wardens/api-warden.md: write its domain primer, then run `warden doctor`
 
 $ warden team
-.claude/wardens.yaml · mode: warn · confidence floor: 0.7
+.agents/wardens.yaml · mode: warn · confidence floor: 0.7 · primers: .agents/wardens, .claude/agents
 
 warden           kind        owns              run   missions  1st-pass  agent
 debrief-scribe   specialist  docs/debriefs/**  3     0         —         plugin: agents/debrief-scribe.md
 evidence-warden  specialist  docs/evidence/**  any   0         —         plugin: agents/evidence-warden.md
-api-warden       domain      services/api/**   2     0         —         .claude/agents/api-warden.md
+api-warden       domain      services/api/**   2     0         —         .agents/wardens/api-warden.md
 
 $ warden route services/api/app/routes/users.py scripts/deploy.sh
 services/api/app/routes/users.py → api-warden
 scripts/deploy.sh → UNOWNED (parent owns it, or scaffold a warden)
 ```
 
-Write the primer in `.claude/agents/api-warden.md`: invariants, failure history, and "never X because Y", anchored as `path:line` so `warden doctor` catches the anchors that go stale. Or copy a tested one from [`examples/agents/`](examples/agents/). Then ask Claude for a change in `services/api/`. The `dispatch` skill routes it to the warden with a brief, and the hooks record what happens. After two missions (the first passed, the second failed once and passed on retry), with the rejected briefs and guard denials from the demo above included:
+Write the primer in `.agents/wardens/api-warden.md` (or `.claude/agents/api-warden.md` when using `--harness claude`): invariants, failure history, and "never X because Y", anchored as `path:line` so `warden doctor` catches the anchors that go stale. Or copy a tested one from [`examples/agents/`](examples/agents/). Then ask your agent for a change in `services/api/`. The `dispatch` skill routes it to the warden with a brief, and hooks (or standalone CLI gates) record what happens. After two missions (the first passed, the second failed once and passed on retry), with the rejected briefs and guard denials from the demo above included:
 
 ```text
 $ warden stats
@@ -246,19 +259,19 @@ The parent then follows the [`dispatch`](skills/dispatch/SKILL.md) FSM: it re-ru
 
 ## Provider-agnostic usage: CLI gates & `--harness`
 
-Wardens works with or without Claude Code hooks. Every contract check can run as a standalone CLI gate (from any agent, shell script, or CI job) or through a thin `--harness` hook adapter backed by the same canonical policy core.
+Wardens works across Claude Code, Antigravity, Codex, Cursor, OpenCode, and generic CLI/CI orchestrators — with or without runtime hooks. Every contract check can run as a standalone CLI gate (ideal for Codex, shell scripts, custom orchestrators, or CI jobs) or through a thin `--harness` hook adapter backed by the same canonical policy core.
 
 ### Initialize for your harness
 
 ```bash
 warden init                        # default (--harness claude): creates .claude/wardens.yaml
 warden init --harness antigravity  # creates .agents/wardens.yaml + .agents/hooks.json
-warden init --harness generic      # creates wardens.yaml at repo root (CLI-first)
+warden init --harness generic      # creates wardens.yaml at repo root (CLI-first: Codex, CI, custom runners)
 ```
 
 ### Standalone CLI gates (no hooks required)
 
-Any orchestrator, agent, or CI workflow can enforce the full MissionBrief → diff authority → UpwardReport loop and record telemetry into `.wardens/ledger.jsonl`:
+Any orchestrator, coding agent (such as Codex or custom subagent runners), shell script, or CI workflow can enforce the full MissionBrief → diff authority → UpwardReport loop and record telemetry into the shared ledger:
 
 ```bash
 # 1. Validate a MissionBrief before dispatching (reads a file or `-` for stdin)
@@ -283,7 +296,7 @@ Ephemeral git worktrees (e.g., per-PR or per-agent worktrees deleted after merge
 
 1. `WARDEN_LEDGER_PATH` — exact file path override (highest priority).
 2. `WARDEN_LEDGER_DIR` — directory containing `ledger.jsonl`.
-3. **Linked git worktree** — when running inside a linked git worktree whose common `.git` directory belongs to a normal non-bare checkout, resolves to `<main-repo>/.wardens/ledger.jsonl` (or `<main-repo>/<ledger>` if `ledger` is customized to a relative path in `wardens.yaml`).
+3. **Linked git worktree** — when running inside a linked git worktree (`git rev-parse --git-common-dir` points to a common `.git` directory outside the worktree belonging to a normal non-bare checkout), resolves to `<dirname(commonGitDir)>/.wardens/ledger.jsonl` (or `<dirname(commonGitDir)>/<ledger>` if `ledger` is customized to a relative path in `wardens.yaml`).
 4. **Local fallback** — `<root>/.wardens/ledger.jsonl` in the main checkout, non-git directories, bare-repo worktrees, or if `git` is unavailable.
 
 Events recorded inside git repositories also include optional `branch` and (in linked worktrees) `worktree` metadata. Run `warden doctor` (or `warden doctor --verbose`) to inspect the active ledger path and resolution source.
@@ -341,20 +354,21 @@ Until you migrate, `warden doctor` fails and tells you to run it, and v0.2 block
 
 ## What is and isn't enforced
 
-Hooks give you guardrails. They don't make a security boundary.
+Hooks and CLI gates give you guardrails. They don't make a security boundary.
 
-- **Enforced:** Edit/Write/MultiEdit/NotebookEdit paths; Bash `never-run`, the `run` allowlist, output redirects, and command substitution; brief validity, authority narrowing, and retry budget; report shape and the confidence-versus-verification rule.
-- **Not enforced:** what a Bash command does inside an allowed prefix. An allowlisted `node script.js` can still write anywhere. Reads aren't restricted. The parent thread is never guarded, because it owns integration.
+- **Enforced:** Edit/Write/MultiEdit/NotebookEdit paths (and git diff paths via `warden check-diff`); shell `never-run`, the `run` allowlist, output redirects, and command substitution; brief validity, authority narrowing, and retry budget; report shape and the confidence-versus-verification rule.
+- **Not enforced:** what a shell command does inside an allowed prefix. An allowlisted `node script.js` can still write anywhere (use `warden check-diff` after a run to audit all resulting file changes). Reads aren't restricted. The parent thread is never guarded, because it owns integration.
 - **Fail-open:** if the hook script itself crashes, the tool call goes ahead and the ledger records a `hook-error`. A broken guard should never lock up a session.
 - **Trial runs:** `mode: warn` logs would-be denials without blocking. Run it that way for a week, size authorities from `warden stats`, then switch to `enforce`.
 
 ## CI
 
-Run `doctor` so typos, stale primers, ownership overlaps and expired pilots fail the build. Fetch the single CLI file pinned to a commit:
+Run `doctor` so typos, stale primers, ownership overlaps and expired pilots fail the build, and optionally run `check-diff` to gate warden branches against their owned globs. Fetch the single CLI file pinned to a commit:
 
 ```bash
 curl -fsSL "https://raw.githubusercontent.com/tylerjrbuell/wardens/<sha>/bin/warden.mjs" -o warden.mjs
 node warden.mjs doctor --strict
+node warden.mjs check-diff --warden api-warden --base origin/main
 ```
 
 (`npx github:tylerjrbuell/wardens` currently fails on an npm bug, `GitFetcher requires an Arborist constructor`.)

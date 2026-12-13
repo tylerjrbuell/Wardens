@@ -2,9 +2,12 @@
 
 ## 0.3.0 — unreleased
 
-**Breaking: the whole team now lives in one file, `.claude/wardens.yaml`.** Run `warden migrate` to convert a v0.2 setup.
+**Breaking: the whole team now lives in one file (`wardens.yaml`, `.agents/wardens.yaml`, or `.claude/wardens.yaml`).** Run `warden migrate` to convert a v0.2 setup.
 
-- `.claude/wardens.yaml` replaces per-agent `warden:` frontmatter blocks and `.wardens/config.json`. Keys: `mode`, `confidence-floor`, `never-run`/`always-run` (added to the built-ins instead of replacing them), `ownership-file`, `ledger`, `agent-dirs`, and `wardens.<name>.{kind, owns, run, expires}`. Agent files hold only the prompt. `.wardens/` holds only runtime state and is gitignored, so the rule is: commit `.claude/`, ignore `.wardens/`.
+- Provider-agnostic config & primer resolution: `wardens.yaml` → `.agents/wardens.yaml` → `.claude/wardens.yaml` and `.agents/wardens/<name>.md` → `.claude/agents/<name>.md` (plus bundled agents). `warden init --harness claude|antigravity|generic` scaffolds the matching layout (and `.agents/hooks.json` for Antigravity).
+- Standalone CLI gates for hookless runtimes (Codex, CI, custom orchestrators): `warden check-brief`, `warden check-diff [--staged] [--base <ref>]`, and `warden check-report`, plus thin `--harness claude|antigravity|cursor|opencode` hook adapters over one canonical policy core.
+- Worktree-persistent outcome ledger: resolves `WARDEN_LEDGER_PATH` → `WARDEN_LEDGER_DIR/ledger.jsonl` → `<main-repo>/.wardens/ledger.jsonl` via `git rev-parse --git-common-dir` inside linked non-bare git worktrees → `<root>/.wardens/ledger.jsonl` fallback, recording optional `branch` and `worktree` metadata.
+- One-file config replaces per-agent `warden:` frontmatter blocks and `.wardens/config.json`. Keys: `mode`, `confidence-floor`, `never-run`/`always-run` (added to the built-ins instead of replacing them), `ownership-file`, `ledger`, `agent-dirs`, and `wardens.<name>.{kind, owns, run, expires}`. Agent files hold only the prompt. `.wardens/` holds only runtime state and is gitignored, so the rule is: commit your config and primers, ignore `.wardens/`.
 - `schema/wardens.schema.json` for editor autocomplete and validation (the `yaml-language-server` comment that `init` writes).
 - Validation with did-you-mean for typos (`own` → `owns`, `mood` → `mode`). One bad key never disables the rest of the guard.
 - New commands: `warden init` (commented starter file, gitignores `.wardens/`), `warden team` (the roster with owned globs, allowed commands, missions and first-pass rate), `warden migrate [--dry-run]`.
