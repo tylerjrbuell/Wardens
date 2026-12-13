@@ -1,6 +1,6 @@
 # Examples
 
-A complete, tested team: [`wardens.yaml`](wardens.yaml) declares all of it, and [`agents/`](agents/) holds each warden's prompt. To adopt one, copy its entry from `wardens.yaml` into your `.claude/wardens.yaml` and its agent file into `.claude/agents/`. Adjust the globs and commands to your layout, and rewrite the domain primer with *your* invariants and incidents. The primers here only show the shape. `warden doctor` checks the result.
+A complete, tested team: [`wardens.yaml`](wardens.yaml) declares all of it, and [`agents/`](agents/) holds each warden's prompt. To adopt one, copy its entry from `wardens.yaml` into your `wardens.yaml` (at repo root, `.agents/wardens.yaml`, or `.claude/wardens.yaml`) and its agent file into `.agents/wardens/` (or `.claude/agents/`). Adjust the globs and commands to your layout, and rewrite the domain primer with *your* invariants and incidents. The primers here only show the shape. `warden doctor` checks the result.
 
 Every example is tested in `tests/examples.test.mjs`: the team must pass `doctor`, and the guard must allow and deny what each file's text claims.
 
@@ -20,7 +20,7 @@ Every example is tested in `tests/examples.test.mjs`: the team must pass `doctor
 
 ## Variants
 
-Each is a complete `.claude/wardens.yaml`:
+Each is a complete `wardens.yaml` (place at `wardens.yaml`, `.agents/wardens.yaml`, or `.claude/wardens.yaml`):
 
 | Variant | Use when |
 |---|---|

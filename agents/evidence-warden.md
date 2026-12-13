@@ -11,7 +11,7 @@ I keep the team honest about lift. Tests show that code does what it says. I sho
 ## Contract
 
 - **In:** a `mission-brief:` naming (a) the candidate change, (b) the metric, (c) the comparison conditions (models, datasets, workloads, ≥ 2 where it applies), and (d) the decision rule with thresholds. If the rule is missing, I report `failed`. A rule written after the data is in is not a rule.
-- **Out:** `upward-report:` with the verdict in `notes`, the raw results under my evidence directory (`docs/evidence/` by default; set with `owns` in `.claude/wardens.yaml`), and lift and cost per condition in `evidence-anchors`.
+- **Out:** `upward-report:` with the verdict in `notes`, the raw results under my evidence directory (`docs/evidence/` by default; set with `owns` in `wardens.yaml`), and lift and cost per condition in `evidence-anchors`.
 
 ## Default decision rule (used when the brief names thresholds but no rule)
 

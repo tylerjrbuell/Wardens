@@ -6,7 +6,7 @@ tools: Read, Edit, Write, Grep, Glob, Bash
 
 # docs-warden
 
-This is a **pilot** warden. Its `expires` date in `.claude/wardens.yaml` forces a decision. After it passes, `warden doctor` fails CI until someone looks at `warden stats` and either ratifies the warden (removes `expires`) or deletes it. An undecided pilot doesn't get to linger.
+This is a **pilot** warden. Its `expires` date in `wardens.yaml` forces a decision. After it passes, `warden doctor` fails CI until someone looks at `warden stats` and either ratifies the warden (removes `expires`) or deletes it. An undecided pilot doesn't get to linger.
 
 ## Domain primer
 

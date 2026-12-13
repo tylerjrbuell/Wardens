@@ -1,8 +1,8 @@
 # yaml-language-server: $schema=https://raw.githubusercontent.com/tylerjrbuell/wardens/main/schema/wardens.schema.json
 #
-# Week one: one warden, warn mode. The hooks record would-be denials, rejected briefs and
-# malformed reports in .wardens/ledger.jsonl without blocking anything. After a week, run
-# `warden stats` and `warden team`, resize `owns`/`run` from what you see, then switch to enforce.
+# Week one: one warden, warn mode. Hooks and CLI gates (`check-brief`, `check-diff`, `check-report`)
+# record would-be denials, rejected briefs and malformed reports in the ledger without blocking anything.
+# After a week, run `warden stats` and `warden team`, resize `owns`/`run` from what you see, then switch to enforce.
 version: 1
 mode: warn
 
