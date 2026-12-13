@@ -13,7 +13,7 @@ The CLI is `bin/warden.mjs` at the plugin root, two directories above this skill
 |---|---|---|
 | `wardens.yaml`, `.agents/wardens.yaml`, or `.claude/wardens.yaml` | **The team** (resolved in that priority order): every warden's `kind`, `owns`, `run`, `expires`, plus team settings | commit |
 | `.agents/wardens/<name>.md` or `.claude/agents/<name>.md` | Each warden's prompt: name, description, tools, and its domain primer (resolved in that order) | commit |
-| `.wardens/` | Runtime state: the outcome ledger | gitignored |
+| `.wardens/` | Runtime state: the outcome ledger (automatically shared with the main checkout across linked git worktrees; override with `WARDEN_LEDGER_PATH` or `WARDEN_LEDGER_DIR`) | gitignored |
 
 Authority (what the hooks enforce) is only ever in `wardens.yaml`. Agent files hold prose for the model.
 

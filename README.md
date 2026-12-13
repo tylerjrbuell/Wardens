@@ -82,6 +82,7 @@ Config and primer files resolve in priority order so teams work cleanly across h
 
 - **Config:** `wardens.yaml` → `.agents/wardens.yaml` → `.claude/wardens.yaml`
 - **Primers:** `.agents/wardens/<name>.md` → `.claude/agents/<name>.md` (plus bundled plugin agents)
+- **Ledger:** `WARDEN_LEDGER_PATH` → `WARDEN_LEDGER_DIR/ledger.jsonl` → main repo's `.wardens/ledger.jsonl` (when inside a linked git worktree) → `<root>/.wardens/ledger.jsonl`
 
 ```
 wardens.yaml (or .agents/wardens.yaml, or .claude/wardens.yaml)
@@ -127,7 +128,7 @@ That excerpt is from [`examples/wardens.yaml`](examples/wardens.yaml), a full ni
 | `never-run` | Commands no warden may run, whatever its own `run` says. Adds to the built-ins |
 | `always-run` | Read-only commands every warden may run. Adds to the built-ins (`ls`, `cat`, `grep`, `git diff/log/show`...) |
 | `ownership-file` | Read owned globs from an existing `[{glob, owner}]` map instead of listing them here ([example](examples/variants/ownership-map.yaml)) |
-| `ledger`, `agent-dirs` | Where the ledger goes (default `.wardens/ledger.jsonl`) and where primer files live (default `[.agents/wardens, .claude/agents]`) |
+| `ledger`, `agent-dirs` | Where the ledger goes (default `.wardens/ledger.jsonl`, shared with the main repo checkout across linked git worktrees; overridable via `WARDEN_LEDGER_PATH` / `WARDEN_LEDGER_DIR`) and where primer files live (default `[.agents/wardens, .claude/agents]`) |
 | `wardens.<name>.kind` | `domain` owns code and fixes it. `specialist` writes only its own reports and routes findings to owners |
 | `wardens.<name>.owns` | Globs the warden may edit. Enforced on Edit/Write and on shell redirects. Quote globs that start with `*` |
 | `wardens.<name>.run` | Commands it may run, prefix-matched per shell segment. Omit it to guard only `never-run`; use `["*"]` for anything not in `never-run` |
@@ -274,7 +275,18 @@ warden check-diff --warden api-warden --base origin/main
 warden check-report report.md --warden api-warden
 ```
 
-All three commands accept `--json` for machine-readable output and append to `.wardens/ledger.jsonl` so `warden stats` and `warden team` track standalone runs alongside hook-enforced runs.
+All three commands accept `--json` for machine-readable output and append to the resolved ledger so `warden stats` and `warden team` track standalone runs alongside hook-enforced runs.
+
+### Shared ledger across git worktrees
+
+Ephemeral git worktrees (e.g., per-PR or per-agent worktrees deleted after merge) automatically share the main repository's `.wardens/ledger.jsonl` so outcome history is not lost when a worktree is removed. Every ledger-aware command (`warden stats`, `warden team`, `warden check-brief`, `warden check-diff`, `warden check-report`, `warden hook`, and `warden doctor`) uses the same resolution order:
+
+1. `WARDEN_LEDGER_PATH` — exact file path override (highest priority).
+2. `WARDEN_LEDGER_DIR` — directory containing `ledger.jsonl`.
+3. **Linked git worktree** — when running inside a linked git worktree whose common `.git` directory belongs to a normal non-bare checkout, resolves to `<main-repo>/.wardens/ledger.jsonl` (or `<main-repo>/<ledger>` if `ledger` is customized to a relative path in `wardens.yaml`).
+4. **Local fallback** — `<root>/.wardens/ledger.jsonl` in the main checkout, non-git directories, bare-repo worktrees, or if `git` is unavailable.
+
+Events recorded inside git repositories also include optional `branch` and (in linked worktrees) `worktree` metadata. Run `warden doctor` (or `warden doctor --verbose`) to inspect the active ledger path and resolution source.
 
 ### Harness hook adapters (`--harness`)
 

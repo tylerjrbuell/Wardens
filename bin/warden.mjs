@@ -3,6 +3,7 @@
 //
 // Zero dependencies. Node >= 18. Config resolution: wardens.yaml → .agents/wardens.yaml → .claude/wardens.yaml
 // Primers resolution: .agents/wardens/<name>.md → .claude/agents/<name>.md (plus bundled agents).
+// Ledger resolution: WARDEN_LEDGER_PATH → WARDEN_LEDGER_DIR/ledger.jsonl → main repo .wardens/ledger.jsonl (in linked git worktrees) → <root>/.wardens/ledger.jsonl.
 //
 //   warden init [--mode warn|enforce] [--harness claude|antigravity|generic]
 //                                       create wardens.yaml (+ hooks for antigravity) and ignore .wardens/
@@ -26,7 +27,7 @@
 // Exit codes: 0 ok, 1 findings/invalid, 2 usage error.
 // Hooks fail OPEN on internal errors (a broken guard must never brick a session) but record the error.
 
-import { readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync, appendFileSync, statSync, unlinkSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync, appendFileSync, statSync, unlinkSync, realpathSync } from "node:fs";
 import { join, resolve, relative, dirname, isAbsolute, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
@@ -543,18 +544,142 @@ export function validateReport(r, config = defaultSettings()) {
   return errs;
 }
 
-// ─── Ledger ──────────────────────────────────────────────────────────────────
+// ─── Git helpers + Ledger ────────────────────────────────────────────────────
+
+function runGit(root, args) {
+  return execFileSync("git", ["-c", "core.quotepath=false", ...args], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 64 << 20,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function tryGit(root, args) {
+  try { return runGit(root, args).trim(); } catch { return null; }
+}
+
+function canonicalPath(p) {
+  try { return realpathSync(p); } catch { return resolve(p); }
+}
+
+/** Inspect git repository / linked worktree state for `root`. Returns null outside git or if git fails. */
+export function inspectGitWorktree(root) {
+  const out = tryGit(root, ["rev-parse", "--git-dir", "--git-common-dir", "--is-bare-repository", "--is-inside-work-tree"]);
+  if (!out) return null;
+  const lines = out.split(/\r?\n/);
+  if (lines.length < 4) return null;
+  const [rawGitDir, rawCommonDir, isBareStr, isInsideStr] = lines;
+  const gitDir = resolve(root, rawGitDir);
+  const commonGitDir = resolve(root, rawCommonDir);
+  const isBare = isBareStr === "true";
+  const isInsideWorkTree = isInsideStr === "true";
+  const isLinkedWorktree = isInsideWorkTree && !isBare && canonicalPath(gitDir) !== canonicalPath(commonGitDir);
+
+  let mainRoot = null;
+  let isMainBare = isBare;
+  if (isLinkedWorktree) {
+    const coreBare = tryGit(root, ["config", "--bool", "--get", "core.bare"]);
+    isMainBare = coreBare === "true";
+    if (!isMainBare && basename(commonGitDir) === ".git") {
+      const candidate = dirname(commonGitDir);
+      const coreWorktree = tryGit(root, ["config", "--get", "core.worktree"]);
+      const worktreeMatches = !coreWorktree || canonicalPath(resolve(commonGitDir, coreWorktree)) === canonicalPath(candidate);
+      try {
+        if (worktreeMatches && existsSync(candidate) && statSync(candidate).isDirectory()) {
+          mainRoot = candidate;
+        }
+      } catch { /* fall back to local ledger */ }
+    }
+  }
+
+  return {
+    gitDir,
+    commonGitDir,
+    isBare,
+    isMainBare,
+    isInsideWorkTree,
+    isLinkedWorktree,
+    mainRoot,
+    worktree: isLinkedWorktree ? basename(gitDir) : null,
+  };
+}
+
+function gitBranch(root) {
+  return tryGit(root, ["symbolic-ref", "--short", "HEAD"]) || tryGit(root, ["rev-parse", "--abbrev-ref", "HEAD"]) || null;
+}
+
+/**
+ * Resolve the outcome ledger file path and its resolution source.
+ * Priority:
+ *   1. WARDEN_LEDGER_PATH (exact file path)
+ *   2. WARDEN_LEDGER_DIR  (directory containing ledger.jsonl)
+ *   3. Main repo's ledger when inside a linked git worktree of a normal non-bare checkout
+ *   4. Local project ledger (<root>/<config.ledger>, default <root>/.wardens/ledger.jsonl)
+ */
+export function resolveLedger(root, config = defaultSettings(), { env = process.env } = {}) {
+  const projectRoot = resolve(root);
+  const configured = config?.ledger || ".wardens/ledger.jsonl";
+
+  const envPath = typeof env?.WARDEN_LEDGER_PATH === "string" ? env.WARDEN_LEDGER_PATH.trim() : "";
+  if (envPath) {
+    return { path: resolve(projectRoot, envPath), source: "env:WARDEN_LEDGER_PATH", shared: true, mainRoot: null, worktree: null, isMainBare: false, git: null };
+  }
+
+  const envDir = typeof env?.WARDEN_LEDGER_DIR === "string" ? env.WARDEN_LEDGER_DIR.trim() : "";
+  if (envDir) {
+    return { path: join(resolve(projectRoot, envDir), "ledger.jsonl"), source: "env:WARDEN_LEDGER_DIR", shared: true, mainRoot: null, worktree: null, isMainBare: false, git: null };
+  }
+
+  if (isAbsolute(configured)) {
+    return { path: resolve(configured), source: "config", shared: false, mainRoot: null, worktree: null, isMainBare: false, git: null };
+  }
+
+  const git = inspectGitWorktree(projectRoot);
+  if (git?.isLinkedWorktree && git.mainRoot) {
+    return { path: resolve(git.mainRoot, configured), source: "worktree", shared: true, mainRoot: git.mainRoot, worktree: git.worktree, isMainBare: false, git };
+  }
+
+  return {
+    path: resolve(projectRoot, configured),
+    source: "local",
+    shared: false,
+    mainRoot: null,
+    worktree: git?.worktree ?? null,
+    isMainBare: Boolean(git?.isMainBare),
+    git,
+  };
+}
+
+export function resolveLedgerPath(root, config = defaultSettings(), opts = {}) {
+  return resolveLedger(root, config, opts).path;
+}
+
+function formatLedgerLabel(root, ledgerPath, source) {
+  if (source === "worktree") return `${ledgerPath} (shared via main repo)`;
+  if (source === "env:WARDEN_LEDGER_PATH") return `${ledgerPath} (WARDEN_LEDGER_PATH)`;
+  if (source === "env:WARDEN_LEDGER_DIR") return `${ledgerPath} (WARDEN_LEDGER_DIR)`;
+  if (source === "config") return `${ledgerPath} (config)`;
+  return relative(root, ledgerPath) || ledgerPath;
+}
 
 function record(root, config, event) {
   try {
-    const file = resolve(root, config.ledger);
-    mkdirSync(dirname(file), { recursive: true });
-    appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), ...event }) + "\n");
+    const resolved = resolveLedger(root, config);
+    const git = resolved.git ?? inspectGitWorktree(root);
+    const meta = {};
+    if (git?.isInsideWorkTree) {
+      const branch = gitBranch(root);
+      if (branch) meta.branch = branch;
+      if (git.worktree) meta.worktree = git.worktree;
+    }
+    mkdirSync(dirname(resolved.path), { recursive: true });
+    appendFileSync(resolved.path, JSON.stringify({ ts: new Date().toISOString(), ...meta, ...event }) + "\n");
   } catch { /* the ledger must never break a session */ }
 }
 
-export function readLedger(root, config) {
-  const file = resolve(root, config.ledger);
+export function readLedger(root, config = defaultSettings(), opts = {}) {
+  const file = resolveLedgerPath(root, config, opts);
   if (!existsSync(file)) return [];
   return readFileSync(file, "utf8").split("\n").filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
 }
@@ -643,19 +768,6 @@ export function checkReport(root, text, { warden = null, sessionId = "cli" } = {
   return { ok: problems.length === 0, valid: problems.length === 0, warden: wardenName, report, problems };
 }
 
-function runGit(root, args) {
-  return execFileSync("git", ["-c", "core.quotepath=false", ...args], {
-    cwd: root,
-    encoding: "utf8",
-    maxBuffer: 64 << 20,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-}
-
-function tryGit(root, args) {
-  try { return runGit(root, args).trim(); } catch { return null; }
-}
-
 /** Collect changed files from git (staged, vs --base ref, or working tree + untracked). */
 export function gitChangedFiles(root, { staged = false, base = null, exclude = [] } = {}) {
   if (tryGit(root, ["rev-parse", "--is-inside-work-tree"]) !== "true") {
@@ -707,7 +819,10 @@ export function checkDiff(root, { warden, staged = false, base = null, sessionId
   if (!warden) throw new UsageError("missing required --warden <name>");
   const team = loadTeam(root);
   const w = requireWarden(team, warden);
-  const files = gitChangedFiles(root, { staged, base, exclude: [team.settings.ledger] });
+  const ledgerPath = resolveLedgerPath(root, team.settings);
+  const relLedger = relative(root, ledgerPath).split("\\").join("/");
+  const exclude = [team.settings.ledger, ...(relLedger && !relLedger.startsWith("..") && !isAbsolute(relLedger) ? [relLedger] : [])];
+  const files = gitChangedFiles(root, { staged, base, exclude });
   const violations = files.filter((p) => !matchesAny(w.edit, p));
   const enforced = team.settings.mode === "enforce";
   if (violations.length) {
@@ -1229,7 +1344,15 @@ export function doctor(root, { today = new Date().toISOString().slice(0, 10) } =
   for (let x = 0; x < domain.length; x++) for (let y = x + 1; y < domain.length; y++)
     for (const ga of domain[x].edit) for (const gb of domain[y].edit)
       if (globsOverlap(ga, gb)) add("error", `${domain[x].name} × ${domain[y].name}`, `owned paths overlap (${ga} ∩ ${gb}) — routing is ambiguous`);
-  return { findings, wardens: wardens.length, agents: agents.length, config: team.exists ? team.configPath : null, agentDirs: team.settings.agentDirs, shadowedConfigs: team.shadowedConfigs };
+  const ledgerInfo = resolveLedger(root, team.settings);
+  if (ledgerInfo.source === "env:WARDEN_LEDGER_PATH" || ledgerInfo.source === "env:WARDEN_LEDGER_DIR") {
+    add("info", "ledger", `overridden by ${ledgerInfo.source.slice(4)} -> ${ledgerInfo.path}`);
+  } else if (ledgerInfo.source === "worktree") {
+    add("info", "ledger", `linked worktree (${ledgerInfo.worktree}) sharing main repo ledger at ${ledgerInfo.path} (override with WARDEN_LEDGER_PATH or WARDEN_LEDGER_DIR)`);
+  } else if (ledgerInfo.worktree && ledgerInfo.isMainBare) {
+    add("info", "ledger", `linked worktree of a bare repo — using local ledger (${ledgerInfo.path}); set WARDEN_LEDGER_PATH or WARDEN_LEDGER_DIR to share across worktrees`);
+  }
+  return { findings, wardens: wardens.length, agents: agents.length, config: team.exists ? team.configPath : null, agentDirs: team.settings.agentDirs, shadowedConfigs: team.shadowedConfigs, ledger: ledgerInfo.path, ledgerSource: ledgerInfo.source };
 }
 
 // ─── wardens.yaml writing (init / new / migrate) ─────────────────────────────
@@ -1562,12 +1685,13 @@ function main(argv) {
     case "team": {
       const team = loadTeam(root);
       const rows = teamRows(team);
+      const ledgerInfo = resolveLedger(root, team.settings);
       if (f.json) {
-        console.log(JSON.stringify({ config: team.exists ? team.configPath : null, agentDirs: team.settings.agentDirs, shadowedConfigs: team.shadowedConfigs, settings: team.settings, wardens: rows, problems: team.problems }, null, 2));
+        console.log(JSON.stringify({ config: team.exists ? team.configPath : null, agentDirs: team.settings.agentDirs, shadowedConfigs: team.shadowedConfigs, ledger: ledgerInfo.path, ledgerSource: ledgerInfo.source, settings: team.settings, wardens: rows, problems: team.problems }, null, 2));
         return 0;
       }
       const s = team.settings;
-      console.log(`${team.exists ? team.configPath : "(no wardens.yaml; bundled defaults only)"} · mode: ${s.mode} · confidence floor: ${s.confidenceFloor} · primers: ${s.agentDirs.join(", ")}${s.ownershipFile ? ` · ownership-file: ${s.ownershipFile}` : ""}\n`);
+      console.log(`${team.exists ? team.configPath : "(no wardens.yaml; bundled defaults only)"} · mode: ${s.mode} · confidence floor: ${s.confidenceFloor} · primers: ${s.agentDirs.join(", ")}${s.ownershipFile ? ` · ownership-file: ${s.ownershipFile}` : ""}${ledgerInfo.shared ? ` · ledger: ${formatLedgerLabel(root, ledgerInfo.path, ledgerInfo.source)}` : ""}\n`);
       const pct = (x) => (x == null ? "—" : `${Math.round(x * 100)}%`);
       const owns = (r) => (r.owns.length ? r.owns[0] + (r.owns.length > 1 ? ` +${r.owns.length - 1}` : "") : "—");
       const width = Math.max(14, ...rows.map((r) => r.name.length)) + 2;
@@ -1643,8 +1767,8 @@ function main(argv) {
       return 1;
     }
     case "doctor": {
-      const { findings, wardens, agents, config, agentDirs } = doctor(root, { today: f.today });
-      console.log(`config: ${config ?? "(none; bundled defaults only)"} · primers: ${agentDirs.join(", ")}`);
+      const { findings, wardens, agents, config, agentDirs, ledger, ledgerSource } = doctor(root, { today: f.today });
+      console.log(`config: ${config ?? "(none; bundled defaults only)"} · primers: ${agentDirs.join(", ")} · ledger: ${formatLedgerLabel(root, ledger, ledgerSource)}`);
       const icon = { error: "✗", warn: "!", info: "·" };
       for (const x of findings.filter((x) => f.verbose || x.level !== "info")) console.log(`${icon[x.level]} [${x.agent}] ${x.msg}`);
       const errors = findings.filter((x) => x.level === "error").length;

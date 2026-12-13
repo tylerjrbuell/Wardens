@@ -16,7 +16,7 @@
       "type": "number", "minimum": 0, "maximum": 1, "default": 0.7,
       "description": "An UpwardReport claiming at least this confidence must list `verification` (commands run + result)."
     },
-    "ledger": { "type": "string", "default": ".wardens/ledger.jsonl", "description": "Where the hooks append the outcome ledger. Keep it under the gitignored .wardens/ directory." },
+    "ledger": { "type": "string", "default": ".wardens/ledger.jsonl", "description": "Where the hooks and CLI gates append the outcome ledger. Relative paths resolve to the main repository root when inside a linked git worktree (overridable via WARDEN_LEDGER_PATH or WARDEN_LEDGER_DIR). Keep it under the gitignored .wardens/ directory." },
     "agent-dirs": { "type": "array", "items": { "type": "string" }, "default": [".agents/wardens", ".claude/agents"], "description": "Directories holding agent primer files (searched in order). The plugin's bundled agents are always available." },
     "ownership-file": {
       "type": "string",
