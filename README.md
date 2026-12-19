@@ -217,6 +217,60 @@ api-warden               3       50%      1         2           3          0    
 
 Already have a subagent you want to turn into a warden? `warden new <its-name> --owns ...` adds it to `wardens.yaml` and keeps its existing agent file.
 
+## Agentic quick starter: let an agent scaffold your wardens
+
+You don't have to hand-write a team. Your coding agent already knows your repo — give it the prompt below and let it map ownership, scaffold the wardens, and prove the team is wired correctly. The Wardens toolset does the enforcing; the agent does the mapping.
+
+**The prompt** (paste into Claude Code, Cursor, Antigravity, Codex, OpenCode, or any CLI agent, from the repo you want to protect):
+
+```text
+You are setting up a Wardens team for this repository (https://github.com/tylerjrbuell/Wardens).
+Wardens are bounded subagents: each one owns a set of paths, takes a typed MissionBrief, and
+ends every response with a typed UpwardReport. Authority is machine-enforced in wardens.yaml —
+never widen it in prose.
+
+Do the following, in order, and stop to ask me before any step marked ⛔:
+
+1. ORIENT. Run `warden init` for my harness
+   (`warden init` for Claude Code, `warden init --harness antigravity`, or
+   `warden init --harness generic` for Codex/CLI/CI). You start in `warn` mode on purpose.
+2. MAP OWNERSHIP. Survey the repo and propose 2–4 domain wardens for the areas where mistakes
+   are expensive and the context isn't obvious from reading the code (invariants, past
+   incidents, quirks). For each proposal, state: name, `owns` globs (smallest set that
+   covers the job), the test/lint/typecheck commands for `run`, and any team-wide
+   `never-run` commands. Do not invent wardens for code the main thread handles fine.
+   ⛔ WAIT for my approval of the roster before creating anything.
+3. SCAFFOLD. For each approved warden run
+   `warden new <name> --owns "<glob>" [--run "<cmd>"] [--kind domain|specialist]`, then write
+   its domain primer in the file it points you to. A primer holds only non-obvious truth:
+   a Map (5–10 lines), Invariants ("never X because Y"), and Failure history. Anchor every
+   claim as `path/to/file.ext:line` so `warden doctor` catches anchors that rot. Keep it
+   under ~80 lines. Copy the shape from an existing example in the Wardens repo
+   (examples/agents/) if you need one.
+4. VERIFY. Run `warden doctor` until it reports 0 errors (add `--strict` to also clear
+   warnings), then prove the guard works. Note: in `warn` mode violations are recorded to
+   the ledger, not denied — so run these checks against an enforce-mode config
+   (`warden init --mode enforce`, or flip `mode: enforce` in wardens.yaml) or verify the
+   ledger record instead:
+   - `warden check-brief` accepts a valid brief and rejects one that widens the warden's
+     authority or leaves `end-state: TBD`;
+   - a warden dispatch editing a path outside its `owns` is denied by the guard;
+   - a report claiming confidence at or above the team's `confidence-floor` (default 0.7)
+     with no `verification` is rejected by `warden check-report`.
+   Paste the actual command output as evidence. Do not claim success you haven't run.
+5. CLOSE. Commit `wardens.yaml` and the primer files (never `.wardens/`, it's gitignored),
+   and tell me the one-line summary I should paste into my notes: roster, mode, and the
+   date to review `warden team` / `warden stats` and consider `mode: enforce`.
+
+Rules you must not break:
+- A brief may only NARROW a warden's authority, never widen it. Widening is my decision.
+- Wardens never commit, push, tag, or publish. The parent (you, in the main thread) integrates.
+- Specialists find and route; domain wardens fix. Don't let a specialist edit product code.
+- If a guard denies a tool call, that is a signal to stop and report — not a puzzle to route around.
+```
+
+Why this prompt works: it hands the agent the same contracts the hooks enforce (MissionBrief in, UpwardReport out, authority lives only in `wardens.yaml`), so the scaffolding it produces passes `warden doctor` the first time. The ⛔ checkpoint in step 2 keeps ownership sizing a human decision — the one call an agent shouldn't make for you. After a week of `warn` mode, read `warden team` and `warden stats`, resize `owns`/`run` where the guard denied legitimate work, then switch to `mode: enforce`.
+
 ## A mission, end to end
 
 The parent opens the Agent prompt with a **MissionBrief**:
